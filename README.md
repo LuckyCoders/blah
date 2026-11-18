@@ -48,7 +48,7 @@ Formatting can also run online. Choose **Online (OpenAI-compatible)** and enter 
 
 The language lists follow the exact model versions: [Parakeet v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), [Whisper](https://github.com/openai/whisper/blob/main/whisper/tokenizer.py), [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-0.6B), and [S1-mini](https://huggingface.co/superwhisper/s1-mini). The Models page shows each model's full language list and source.
 
-Existing Hex models can be reused. The default folder is `~/Library/Application Support/voice-control/models`; choose another folder in Models if needed. Model weights are downloaded separately from the app. See [third-party notices](THIRD_PARTY_NOTICES.md) for the runtimes and model sources.
+Models are stored in `~/Library/Application Support/Blah/Models` by default. To reuse existing Hex models, choose `~/Library/Application Support/voice-control/models` in Models. Model weights are downloaded separately from the app. See [third-party notices](THIRD_PARTY_NOTICES.md) for the runtimes and model sources.
 
 ## History
 

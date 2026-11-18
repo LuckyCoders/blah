@@ -108,6 +108,10 @@ final class Preferences {
     /// Minutes of inactivity before models are freed; 0 keeps them loaded.
     var unloadAfterMinutes: Int { didSet { save() } }
     static let unloadChoices = [5, 15, 30, 60, 120, 0]
+    private static let applicationSupport = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support")
+    static let defaultModelDirectory = applicationSupport.appendingPathComponent("Blah/Models").path
+    private static let legacyModelDirectory = applicationSupport.appendingPathComponent("voice-control/models").path
 
     private struct Saved: Codable {
         var microphonePriority: [Microphone]?
@@ -137,7 +141,8 @@ final class Preferences {
             key = saved.key
             cleanup = saved.cleanup
             replacements = saved.replacements ?? []
-            modelDirectory = saved.modelDirectory
+            // Move users still on the old voice-control default to Blah's own folder.
+            modelDirectory = saved.modelDirectory == Self.legacyModelDirectory ? Self.defaultModelDirectory : saved.modelDirectory
             orbPosition = saved.orbPosition ?? .bottom
             indicatorStyle = saved.indicatorStyle ?? .orb
             // Migrate the original paired sound setting without resetting other preferences.
@@ -167,8 +172,7 @@ final class Preferences {
             startSoundVolume = 0.3
             stopSoundVolume = 0.3
             unloadAfterMinutes = 15
-            modelDirectory = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/voice-control/models").path
+            modelDirectory = Self.defaultModelDirectory
         }
     }
 
