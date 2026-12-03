@@ -15,7 +15,7 @@ trap 'rm -rf "$staging"' EXIT
 ditto .build/Blah.app "$staging/Blah.app"
 codesign --verify --deep --strict "$staging/Blah.app"
 
-# Quit normally so capture and helper cleanup finish before installing.
+# Quit normally so a recording in progress ends cleanly before installing.
 swift -e '
 import AppKit
 let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.dk.blah")

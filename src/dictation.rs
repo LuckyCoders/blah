@@ -1,0 +1,669 @@
+//! Dictation itself: the key gesture, recording, transcription, and pasting. It runs on its
+//! own thread and hears everything as an `Event`, so none of its state is shared.
+//!
+//! Hold the key to record and release to paste. A quick double tap records hands-free until
+//! the next tap. Each recording is transcribed while the person speaks, and transcripts are
+//! pasted in the order they were spoken.
+
+use crate::app::{App, Permission};
+use crate::engine::{self, Engine, Transcript};
+use crate::history::{self, Entry};
+use crate::mac::{self, Clipboard, Key, Sounds};
+use crate::models;
+use crate::prefs::{Microphone, Prefs, Sound};
+use crate::replacements::{self, Replacement};
+use crate::ui::indicator::{Indicator, Look, Phase};
+use rune::{AppHandle, AudioInputConfig, AudioInputState, AudioInputStream, MicPermission, Recorder};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const NO_SPEECH: &str = "No speech was detected.";
+/// A press shorter than this is a tap: the first half of a double tap, or a mistake.
+const TAP: f64 = 0.22;
+/// How soon the second tap of a double tap must follow.
+const DOUBLE_TAP: f64 = 0.3;
+/// Audio the microphone had not delivered yet when the key came up: a few 20 ms buffers.
+const TAIL: Duration = Duration::from_millis(80);
+/// Dictations that may wait to be pasted before new recordings are refused.
+const QUEUE_LIMIT: usize = 4;
+
+pub enum Event {
+    Key(Key),
+    /// Settings changed.
+    Prefs(Box<Prefs>),
+    /// The settings window appeared: report microphones and permissions now.
+    Refresh,
+    RequestPermission(Permission),
+    /// Start or stop recording a new dictation key.
+    CaptureKey(bool),
+    PreviewSound(bool),
+    PreviewIndicator,
+    DismissNotice,
+    /// Paste the newest transcript into this app.
+    PasteLast(Option<i32>),
+    Quit,
+    Loaded(String, Result<Arc<Engine>, String>),
+    /// A recording's microphone is closed, so its stop sound may play.
+    Stopped(Option<Sound>),
+    /// The oldest waiting dictation is being pasted.
+    Pasting,
+    /// The oldest waiting dictation is done. With the history as written, if it changed.
+    Finished { notice: Option<String>, history: Option<Vec<Entry>> },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Permissions {
+    pub microphone: bool,
+    pub input_monitoring: bool,
+    pub accessibility: bool,
+}
+
+impl Permissions {
+    pub fn all(&self) -> bool {
+        self.microphone && self.input_monitoring && self.accessibility
+    }
+
+    pub fn read() -> Self {
+        Permissions { microphone: Recorder::permission() == MicPermission::Granted, input_monitoring: mac::input_monitoring_allowed(), accessibility: mac::accessibility_allowed() }
+    }
+}
+
+/// What the settings window shows about dictation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub permissions: Permissions,
+    pub model_ready: bool,
+    pub model_loading: bool,
+    /// Recording, transcribing, or pasting.
+    pub busy: bool,
+    /// One line, such as "Ready to dictate".
+    pub text: String,
+    /// A problem to show until dismissed.
+    pub notice: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Idle,
+    /// The key is down.
+    Held,
+    /// The key came up after a tap. A second tap soon locks the recording on.
+    Waiting,
+    /// Recording hands-free until the next tap.
+    Locked,
+}
+
+/// A recording in progress.
+struct Capture {
+    stream: AudioInputStream,
+    /// Where the microphone's audio goes. Emptied to end the recording.
+    audio: Arc<Mutex<Option<Sender<Vec<f32>>>>>,
+    transcript: Receiver<Transcript>,
+    target: Option<i32>,
+    cancelled: Arc<AtomicBool>,
+    model: String,
+}
+
+impl Capture {
+    fn stop(&self) {
+        self.stream.stop();
+        *self.audio.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+/// Work for the thread that pastes, in the order spoken.
+enum Output {
+    /// The key went down: remember the clipboard.
+    Prepare,
+    Job { transcript: Receiver<Transcript>, target: Option<i32>, replacements: Vec<Replacement>, model: String, cancelled: Arc<AtomicBool> },
+    PasteLast(Option<i32>),
+}
+
+pub fn spawn(app: AppHandle<App>, indicator: Indicator, prefs: Prefs) -> Sender<Event> {
+    let (events, inbox) = channel();
+    let (output, jobs) = channel();
+    let results = events.clone();
+    std::thread::spawn(move || paste_loop(jobs, results));
+    let sender = events.clone();
+    std::thread::spawn(move || {
+        let mut dictation = Dictation {
+            events: sender,
+            app,
+            indicator,
+            prefs,
+            engine: None,
+            loading: None,
+            model_error: None,
+            permissions: Permissions::default(),
+            listening: false,
+            capturing_key: false,
+            devices: Vec::new(),
+            mode: Mode::Idle,
+            pressed_at: 0.0,
+            released_at: 0.0,
+            gesture: None,
+            capture: None,
+            visible: false,
+            stop_sound: None,
+            output,
+            waiting: Vec::new(),
+            pasting: false,
+            notice: None,
+            notice_until: None,
+            preview_until: None,
+            sounds: Sounds::default(),
+            published: None,
+            shown: None,
+        };
+        dictation.load_model();
+        dictation.run(inbox);
+    });
+    events
+}
+
+struct Dictation {
+    events: Sender<Event>,
+    app: AppHandle<App>,
+    indicator: Indicator,
+    prefs: Prefs,
+    engine: Option<Arc<Engine>>,
+    /// The model being loaded.
+    loading: Option<String>,
+    model_error: Option<String>,
+    permissions: Permissions,
+    /// The key tap is running.
+    listening: bool,
+    capturing_key: bool,
+    devices: Vec<Microphone>,
+    mode: Mode,
+    /// Event times of the last press and release, in seconds since startup.
+    pressed_at: f64,
+    released_at: f64,
+    /// When a held key becomes a visible recording, or a lone tap is given up on.
+    gesture: Option<Instant>,
+    capture: Option<Capture>,
+    /// The recording is long enough to show and to count as a dictation.
+    visible: bool,
+    /// The stop sound owed because the start sound played.
+    stop_sound: Option<Sound>,
+    output: Sender<Output>,
+    /// Dictations recorded and not yet pasted, oldest first, by their cancel flags.
+    waiting: Vec<Arc<AtomicBool>>,
+    pasting: bool,
+    notice: Option<String>,
+    /// When the indicator stops showing the notice.
+    notice_until: Option<Instant>,
+    preview_until: Option<Instant>,
+    sounds: Sounds,
+    published: Option<Status>,
+    shown: Option<Look>,
+}
+
+impl Dictation {
+    fn run(&mut self, inbox: Receiver<Event>) {
+        let mut checked = Instant::now() - Duration::from_secs(60);
+        loop {
+            // Permissions and microphones change outside the app, so they are polled: every
+            // second while something is missing or Settings is open, rarely otherwise.
+            let interval = Duration::from_secs(if self.permissions.all() && !self.app.is_visible() { 10 } else { 1 });
+            if checked.elapsed() >= interval {
+                checked = Instant::now();
+                self.check_system();
+            }
+            self.check_timers();
+            self.publish();
+            let mut wake = checked + interval;
+            for due in [self.gesture, self.notice_until, self.preview_until].into_iter().flatten() {
+                wake = wake.min(due);
+            }
+            if self.capture.is_some() {
+                // Often enough to notice a microphone that was unplugged.
+                wake = wake.min(Instant::now() + Duration::from_millis(250));
+            }
+            match inbox.recv_timeout(wake.saturating_duration_since(Instant::now())) {
+                Ok(Event::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(Event::Refresh) => checked = Instant::now() - interval,
+                Ok(event) => self.handle(event),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        mac::stop_keys();
+        self.discard();
+        for cancelled in &self.waiting {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        self.indicator.hide();
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Key(Key::Press { at, target }) => self.press(at, target),
+            Event::Key(Key::Release { at }) => self.release(at),
+            Event::Key(Key::Chord) => {
+                if matches!(self.mode, Mode::Held | Mode::Waiting) {
+                    self.discard();
+                }
+            }
+            Event::Key(Key::Escape) => self.cancel(),
+            Event::Key(Key::Interrupted) => {
+                if self.capture.is_some() {
+                    self.discard();
+                    self.set_notice("Keyboard monitoring was interrupted. Try again.");
+                }
+            }
+            Event::Key(Key::Captured(capture, chosen)) => {
+                self.capturing_key = chosen.is_none();
+                self.app.update(move |app, _| app.core.key_captured(capture, chosen));
+            }
+            Event::Key(Key::CaptureCancelled) => {
+                self.capturing_key = false;
+                self.app.update(|app, _| app.core.cancel_key_capture());
+            }
+            Event::CaptureKey(on) => {
+                self.capturing_key = on && self.capture.is_none();
+                self.sync_keys();
+                if on && !self.listening {
+                    self.capturing_key = false;
+                    self.app.update(|app, _| app.core.cancel_key_capture());
+                    self.set_notice("Allow Input Monitoring and Accessibility before choosing a key.");
+                }
+            }
+            Event::Prefs(prefs) => {
+                self.prefs = *prefs;
+                mac::set_key(self.prefs.key.code);
+                // A changed setting is also the way to retry a model that failed to load.
+                self.model_error = None;
+                self.load_model();
+            }
+            Event::RequestPermission(permission) => request(permission),
+            Event::PreviewSound(starting) => {
+                if self.capture.is_none() {
+                    let (sound, volume) = if starting { (self.prefs.start_sound, self.prefs.start_volume) } else { (self.prefs.stop_sound, self.prefs.stop_volume) };
+                    self.sounds.play(sound, volume);
+                }
+            }
+            Event::PreviewIndicator => self.preview_until = Some(Instant::now() + Duration::from_secs(6)),
+            Event::DismissNotice => (self.notice, self.notice_until) = (None, None),
+            Event::PasteLast(target) => {
+                if self.capture.is_none() && self.waiting.is_empty() {
+                    let _ = self.output.send(Output::PasteLast(target));
+                }
+            }
+            Event::Loaded(id, result) => {
+                if self.loading.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+                self.loading = None;
+                match result {
+                    Ok(engine) => (self.engine, self.model_error) = (Some(engine), None),
+                    Err(error) => {
+                        self.model_error = Some(error.clone());
+                        self.set_notice(&error);
+                    }
+                }
+                // The settings may have changed while this one loaded.
+                if self.prefs.model != id {
+                    self.load_model();
+                }
+            }
+            Event::Stopped(sound) => {
+                if let Some(sound) = sound {
+                    self.sounds.play(sound, self.prefs.stop_volume);
+                }
+            }
+            Event::Pasting => self.pasting = true,
+            Event::Finished { notice, history } => {
+                self.pasting = false;
+                if !self.waiting.is_empty() {
+                    self.waiting.remove(0);
+                }
+                if let Some(notice) = notice {
+                    self.set_notice(&notice);
+                }
+                if let Some(history) = history {
+                    self.app.update(move |app, _| (app.core.history, app.core.history_error) = (history, None));
+                }
+            }
+            Event::Refresh | Event::Quit => {}
+        }
+    }
+
+    // The key gesture
+
+    fn press(&mut self, at: f64, target: Option<i32>) {
+        match self.mode {
+            Mode::Locked => self.finish(),
+            Mode::Waiting => {
+                if (0.0..=DOUBLE_TAP).contains(&(at - self.released_at)) {
+                    self.mode = Mode::Locked;
+                    self.gesture = None;
+                    self.show_capture();
+                } else {
+                    // A late press is a new dictation, not the second half of a double tap.
+                    self.discard();
+                    self.start(at, target);
+                }
+            }
+            Mode::Idle if self.capture.is_none() && self.engine.is_some() => {
+                if self.waiting.len() >= QUEUE_LIMIT {
+                    self.set_notice("Let the queued dictations finish before recording again.");
+                } else {
+                    self.start(at, target);
+                }
+            }
+            Mode::Idle | Mode::Held => {}
+        }
+    }
+
+    fn release(&mut self, at: f64) {
+        if self.mode != Mode::Held {
+            return;
+        }
+        if at - self.pressed_at >= TAP {
+            self.finish();
+        } else {
+            self.mode = Mode::Waiting;
+            self.released_at = at;
+            self.gesture = Some(Instant::now() + Duration::from_secs_f64(DOUBLE_TAP));
+        }
+    }
+
+    fn check_timers(&mut self) {
+        let now = Instant::now();
+        if self.gesture.is_some_and(|due| due <= now) {
+            self.gesture = None;
+            match self.mode {
+                Mode::Held => self.show_capture(),
+                Mode::Waiting => self.discard(),
+                Mode::Idle | Mode::Locked => {}
+            }
+        }
+        if self.notice_until.is_some_and(|due| due <= now) {
+            self.notice_until = None;
+        }
+        if self.preview_until.is_some_and(|due| due <= now) {
+            self.preview_until = None;
+        }
+        if let Some(AudioInputState::DeviceLost(_)) = self.capture.as_ref().map(|capture| capture.stream.state()) {
+            self.discard();
+            self.set_notice("The microphone was disconnected. Try recording again.");
+        }
+    }
+
+    // Recording
+
+    fn start(&mut self, at: f64, target: Option<i32>) {
+        let Some(engine) = self.engine.clone() else { return };
+        (self.notice, self.notice_until) = (None, None);
+        // The clipboard is read while the person speaks, so it does not delay the paste.
+        let _ = self.output.send(Output::Prepare);
+        let devices = microphones();
+        let wanted = self.prefs.microphones.iter().find(|known| devices.iter().any(|device| device.id == known.id));
+        let Some(microphone) = wanted.or(devices.first()).cloned() else {
+            return self.set_notice("No microphone is available. Connect a microphone and try again.");
+        };
+        let (audio, transcript) = engine::transcribe(engine.clone(), self.prefs.languages.clone());
+        let audio = Arc::new(Mutex::new(Some(audio)));
+        let (sink, level) = (audio.clone(), self.indicator.level().clone());
+        let config = AudioInputConfig::new(engine::SAMPLE_RATE, 1).device_id(microphone.id).on_samples(move |samples| {
+            let energy: f32 = samples.iter().map(|sample| sample * sample).sum();
+            level.set(((energy / samples.len().max(1) as f32).sqrt() * 8.0).min(1.0));
+            if let Some(audio) = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+                let _ = audio.send(samples.to_vec());
+            }
+        });
+        match AudioInputStream::open(config) {
+            Ok(stream) => {
+                self.capture = Some(Capture { stream, audio, transcript, target, cancelled: Arc::new(AtomicBool::new(false)), model: engine.id.clone() });
+                self.mode = Mode::Held;
+                self.pressed_at = at;
+                self.gesture = Some(Instant::now() + Duration::from_secs_f64(TAP));
+            }
+            Err(error) => self.set_notice(&format!("Could not record from {}. {error}", microphone.name)),
+        }
+    }
+
+    /// A tap can still be a mistake, so the indicator and start sound wait until the key has
+    /// been held a moment or the recording was locked on.
+    fn show_capture(&mut self) {
+        self.preview_until = None;
+        if !self.visible {
+            self.visible = true;
+            self.stop_sound = Some(self.prefs.stop_sound);
+            self.sounds.play(self.prefs.start_sound, self.prefs.start_volume);
+        }
+    }
+
+    fn end_gesture(&mut self) -> Option<Sound> {
+        (self.mode, self.gesture, self.visible) = (Mode::Idle, None, false);
+        self.indicator.level().set(0.0);
+        self.stop_sound.take()
+    }
+
+    /// Ends the recording and queues it to be pasted.
+    fn finish(&mut self) {
+        let Some(capture) = self.capture.take() else { return };
+        let sound = self.end_gesture();
+        self.waiting.push(capture.cancelled.clone());
+        let (events, output, replacements) = (self.events.clone(), self.output.clone(), self.prefs.replacements.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(TAIL);
+            capture.stop();
+            let _ = events.send(Event::Stopped(sound));
+            let Capture { transcript, target, cancelled, model, .. } = capture;
+            let _ = output.send(Output::Job { transcript, target, replacements, model, cancelled });
+        });
+    }
+
+    /// Ends the recording and throws it away.
+    fn discard(&mut self) {
+        let sound = self.end_gesture();
+        if let Some(capture) = self.capture.take() {
+            capture.cancelled.store(true, Ordering::Relaxed);
+            capture.stop();
+            let _ = self.events.send(Event::Stopped(sound));
+        }
+    }
+
+    /// Escape: stops the recording, or else the newest dictation still waiting.
+    fn cancel(&mut self) {
+        if self.capture.is_some() {
+            self.discard();
+        } else if let Some(cancelled) = self.waiting.iter().rev().find(|cancelled| !cancelled.load(Ordering::Relaxed)) {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // Models, permissions, microphones
+
+    fn load_model(&mut self) {
+        let wanted = &self.prefs.model;
+        if self.loading.is_some() || self.capture.is_some() || self.engine.as_ref().is_some_and(|engine| &engine.id == wanted) {
+            return;
+        }
+        self.engine = None;
+        if !models::installed().contains(&wanted.as_str()) {
+            return;
+        }
+        self.loading = Some(wanted.clone());
+        let (id, events) = (wanted.clone(), self.events.clone());
+        std::thread::spawn(move || {
+            let result = engine::load(&id);
+            let _ = events.send(Event::Loaded(id, result));
+        });
+    }
+
+    fn check_system(&mut self) {
+        self.permissions = Permissions::read();
+        self.sync_keys();
+        if self.app.is_visible() {
+            let devices = microphones();
+            if devices != self.devices {
+                self.devices = devices.clone();
+                self.app.update(move |app, _| app.core.set_devices(devices));
+            }
+        }
+    }
+
+    /// Runs the key tap exactly while it can do something.
+    fn sync_keys(&mut self) {
+        let wanted = self.permissions.all() && (self.engine.is_some() || self.capturing_key);
+        if wanted && !self.listening {
+            let events = self.events.clone();
+            self.listening = mac::start_keys(move |key| drop(events.send(Event::Key(key))));
+            mac::set_key(self.prefs.key.code);
+        } else if !wanted && self.listening {
+            self.discard();
+            mac::stop_keys();
+            self.listening = false;
+        }
+        if self.listening {
+            mac::capture_key(self.capturing_key);
+        }
+    }
+
+    // What the person sees
+
+    fn set_notice(&mut self, notice: &str) {
+        self.notice = Some(notice.to_owned());
+        self.notice_until = Some(Instant::now() + Duration::from_secs(if notice == NO_SPEECH { 3 } else { 8 }));
+    }
+
+    fn publish(&mut self) {
+        self.sync_keys();
+        let recording = self.capture.is_some();
+        mac::ESCAPE_CANCELS.store(recording || self.waiting.iter().any(|cancelled| !cancelled.load(Ordering::Relaxed)), Ordering::Relaxed);
+        let ready = self.engine.is_some();
+        let text = if self.visible {
+            if self.mode == Mode::Locked { "Recording hands-free" } else { "Listening" }
+        } else if !self.waiting.is_empty() {
+            if self.pasting { "Pasting" } else { "Transcribing" }
+        } else if self.loading.is_some() {
+            "Loading the model"
+        } else if ready && self.permissions.all() {
+            "Ready to dictate"
+        } else if !ready && self.model_error.is_none() {
+            "Download a model to dictate"
+        } else {
+            "Finish setup to dictate"
+        };
+        let status = Status {
+            permissions: self.permissions.clone(),
+            model_ready: ready,
+            model_loading: self.loading.is_some(),
+            busy: recording || !self.waiting.is_empty(),
+            text: text.to_owned(),
+            notice: self.notice.clone(),
+        };
+        if self.published.as_ref() != Some(&status) {
+            self.published = Some(status.clone());
+            self.app.update(move |app, _| app.core.status = status);
+        }
+
+        let phase = if self.visible {
+            Some(if self.mode == Mode::Locked { Phase::HandsFree } else { Phase::Listening })
+        } else if !self.waiting.is_empty() {
+            Some(if self.pasting { Phase::Pasting } else { Phase::Transcribing })
+        } else if self.notice.is_some() && self.notice_until.is_some() {
+            Some(Phase::Notice)
+        } else if self.preview_until.is_some() {
+            Some(Phase::Preview)
+        } else {
+            None
+        };
+        let look = phase.map(|phase| Look {
+            style: self.prefs.indicator,
+            position: self.prefs.position,
+            phase,
+            notice: self.notice.clone().filter(|_| phase == Phase::Notice),
+        });
+        if look != self.shown {
+            match &look {
+                Some(look) => self.indicator.show(look.clone()),
+                None => self.indicator.hide(),
+            }
+            self.shown = look;
+        }
+    }
+}
+
+fn request(permission: Permission) {
+    match permission {
+        Permission::Microphone if Recorder::permission() == MicPermission::Undetermined => Recorder::request_permission(|_| {}),
+        Permission::Microphone => mac::open_privacy("Privacy_Microphone"),
+        Permission::InputMonitoring => mac::request_input_monitoring(),
+        Permission::Accessibility => mac::request_accessibility(),
+    }
+}
+
+/// Connected microphones, the system default first. macOS also lists the aggregate devices it
+/// builds for itself, which nobody can pick.
+fn microphones() -> Vec<Microphone> {
+    rune::list_audio_input_devices()
+        .into_iter()
+        .filter(|device| !device.id.starts_with("CADefaultDeviceAggregate") && !device.name.starts_with("CADefaultDeviceAggregate"))
+        .map(|device| Microphone { id: device.id, name: device.name })
+        .collect()
+}
+
+/// Pastes dictations in the order they were spoken, on its own thread because both waiting
+/// for a transcript and pasting block.
+fn paste_loop(jobs: Receiver<Output>, events: Sender<Event>) {
+    let mut clipboard = Clipboard::default();
+    loop {
+        let job = match clipboard.restore_at() {
+            Some(due) => match jobs.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(job) => job,
+                Err(RecvTimeoutError::Timeout) => {
+                    clipboard.restore();
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+            None => match jobs.recv() {
+                Ok(job) => job,
+                Err(_) => return,
+            },
+        };
+        match job {
+            Output::Prepare => clipboard.prepare(),
+            Output::PasteLast(target) => {
+                let Some(entry) = history::load().ok().and_then(|mut entries| entries.pop()) else { continue };
+                // The menu needs a moment to close before Command-V is sent.
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = clipboard.paste(&entry.text, target, &AtomicBool::new(false));
+            }
+            Output::Job { transcript, target, replacements, model, cancelled } => {
+                let (notice, history) = paste(&mut clipboard, &events, transcript, target, &replacements, &model, &cancelled);
+                let _ = events.send(Event::Finished { notice, history });
+            }
+        }
+    }
+}
+
+/// Returns a problem to show, and the history if this dictation was added to it.
+fn paste(clipboard: &mut Clipboard, events: &Sender<Event>, transcript: Receiver<Transcript>, target: Option<i32>, replacements: &[Replacement], model: &str, cancelled: &AtomicBool) -> (Option<String>, Option<Vec<Entry>>) {
+    let stopped = || cancelled.load(Ordering::Relaxed);
+    let Ok(transcript) = transcript.recv() else { return (Some("Transcription failed. Try again.".into()), None) };
+    if stopped() {
+        return (None, None);
+    }
+    if transcript.samples < engine::SAMPLE_RATE as usize / 5 {
+        return (Some("Recording was too short. Hold the key a little longer.".into()), None);
+    }
+    if transcript.text.is_empty() {
+        return (Some(NO_SPEECH.into()), None);
+    }
+    let text = replacements::apply(replacements, &transcript.text);
+    let _ = events.send(Event::Pasting);
+    let duration = transcript.samples as f64 / engine::SAMPLE_RATE as f64;
+    // A transcript that cannot be saved is still pasted, and stays on the clipboard.
+    let (history, notice) = match history::append(Entry::new(transcript.text, text.clone(), model, duration)) {
+        Ok(entries) => (Some(entries), None),
+        Err(error) => (None, Some(error)),
+    };
+    let _ = clipboard.paste(&text, target, cancelled);
+    (notice, history)
+}

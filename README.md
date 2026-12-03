@@ -2,53 +2,53 @@
 
 ![Blah: hold the key, speak while the particle orb appears, then release to insert the transcript into your app.](Artwork/readme/banner.png)
 
-A small local dictation app for macOS 27 and Windows 10/11 x64, inspired by [Hex](https://github.com/kitlangton/Hex). Hold a key, speak, and paste the transcript into your app. Transcription and optional formatting run locally.
+A small local dictation app for macOS, inspired by [Hex](https://github.com/kitlangton/Hex). Hold a key, speak, and Blah pastes the transcript into your app. Transcription runs on your Mac.
 
-**Windows:** see [Windows setup, portable exe builds and tests](Windows/README.md).
-The native Swift macOS app and its build/signing workflow are preserved. The
-instructions below describe macOS.
+Blah is written in Rust. [Rune](https://github.com/anomalyco/rune) draws the interface and [tinyasr](https://github.com/dkaraush/tinyasr) runs the speech models, the same ones Telegram uses for on-device transcription.
 
 > [!WARNING]
-> This application was built entirely with gpt-6-astra. Use it at your own risk.
+> AI coding agents wrote this application. Use it at your own risk.
 
 ## Use
 
 - Hold your dictation key to record. Release to transcribe and paste.
 - Double-tap to record hands-free. Tap again to finish. Escape cancels.
-- Choose the orb or the Notch style in General. Notch grows the MacBook notch downward, in black, with one word for the current state. The colors show what Blah is doing: violet while listening, cyan once it transcribes as you speak, blue while transcribing, amber while formatting, green when pasting, and red-orange for a problem.
-- Left-click the menu bar icon to paste the last transcription or quit. Right-click for Settings.
-- In General, click your dictation key and press a replacement. Letters, numbers, and standalone modifiers work too. Choose models, formatting, orb position, and launch at login there.
+- Click the menu bar icon to paste the last transcription, open Settings, or quit.
+- Choose how Blah shows it is listening in General. Bars is a small dark pill whose bars jump with your voice, breathe while Blah works, and turn red-orange for a problem. Notch grows the MacBook notch downward, in black, with one word for the current state and colors for it: violet while listening, blue while transcribing, green when pasting, and red-orange for a problem.
+- In General, click your dictation key and press a replacement. Letters, numbers, and standalone modifiers work too.
 - Arrange microphones by priority. Blah uses the first available one, remembers disconnected microphones, and adds new ones at the bottom.
-- Add word or phrase corrections in Replacements, with Match case and Whole words options for each rule. Rules run from top to bottom after formatting, including when formatting is off or fails.
-- Browse, search, and copy previous dictations in Transcript History, including the original text before formatting.
+- Add word or phrase corrections in Replacements, with Match case and Whole words options for each rule. Rules run from top to bottom on every transcript.
+- Browse, search, and copy previous dictations in Transcript History.
 
-Enable Microphone, Input Monitoring, and Accessibility when prompted. The default key is Globe / Fn. Set "Press Globe key to" to "Do Nothing" in macOS Keyboard settings. A plain key such as P is reserved for dictation when pressed alone; combinations such as Command-P still work. Escape cancels key selection, and Caps Lock cannot be used for hold-to-dictate.
+Enable Microphone, Input Monitoring, and Accessibility when prompted. Settings opens by itself until those are allowed and a model is downloaded. After that Blah starts quietly in the menu bar.
 
-If formatting fails, Blah uses the original transcript. If it cannot paste, the transcript stays on the clipboard.
+The default key is Globe / Fn. Set "Press Globe key to" to "Do Nothing" in macOS Keyboard settings. A plain key such as P is reserved for dictation when pressed alone, and combinations such as Command-P still work. Escape cancels key selection, and Caps Lock cannot be used for hold-to-dictate.
+
+If Blah cannot paste, the transcript stays on the clipboard.
 
 ## Models
 
-In Settings → Models, filter by the language you speak, download a model, then choose Use. You can also select downloaded models in General.
+In Settings → Models, download a model and choose Use. Each model is a pack of about 35 MB for a few related languages, so you pick the pack that has yours.
 
-| Model | Purpose | Languages | Download |
-| --- | --- | --- | --- |
-| Parakeet Unified English / v2 | Transcription | English | About 730 MB |
-| Parakeet v3 | Transcription | 25, including English, French, and Russian | 740 MB |
-| Whisper large-v3-turbo | Transcription | 100, including English, French, and Russian | 886 MB |
-| Qwen3-ASR 0.6B | Transcription | 30, including English, French, and Russian | 850 MB |
-| S1-mini by Superwhisper | Formatting | English only | 484 MB |
+| Model | Languages |
+| --- | --- |
+| English, Russian, Ukrainian | English, Russian, Ukrainian |
+| Spanish, Italian, Portuguese | English, Spanish, Italian, Portuguese |
+| French, German | French, German |
+| Turkish, Azerbaijani | Turkish, Azerbaijani |
+| Indonesian, Malay | Indonesian, Malay |
+| Hindi, Marathi, Urdu | Hindi, Marathi, Urdu |
+| Arabic | Arabic, with eleven regional variants |
+| Persian | English, Persian |
+| Uzbek | English, Uzbek in Latin or Cyrillic |
+| Chinese | Simplified or Traditional |
+| Khmer | English, Khmer |
 
-Parakeet Unified English transcribes while you speak, so a two-minute dictation pastes about as fast as a short one. Other models transcribe after you release the key.
+In General, check the languages you speak. With one checked, Blah always writes that language. With several, the model picks for each sentence, which costs that many times the work and can confuse close languages such as Russian and Ukrainian. Check only what you use.
 
-Whisper and Qwen3-ASR let you choose the spoken language or detect it automatically. Parakeet v3 recognizes its supported languages automatically. For English spoken with a French or Russian accent, choose English. Language coverage does not guarantee accuracy for a particular accent; compare models on recordings from the people using them.
+The models write punctuation and capitals themselves, so there is no separate formatting step. Blah transcribes while you speak. Releasing the key only has to finish the last sentence, so a long dictation pastes about as fast as a short one.
 
-S1-mini is specialized for English; Blah skips it when text language detection confidently identifies another language. For other languages, use online or agent formatting. Select Off to keep the transcript without model formatting. Failed formatting keeps the original transcript.
-
-Formatting can also run online. Choose **Online (OpenAI-compatible)** and enter a base URL, model, and API key; Blah calls the endpoint's Responses API (`/v1/responses`), which OpenAI and Codex subscription proxies support. The key is stored in your Keychain. Or choose **Agent (ACP)** to use a coding agent's own sign-in through an [Agent Client Protocol](https://agentclientprotocol.com) adapter: [Codex](https://github.com/agentclientprotocol/codex-acp), [Pi](https://github.com/svkozak/pi-acp), or a custom command. The agent starts when you begin recording and uses a fresh session for each dictation. For Codex, Blah turns off the MCP servers and plugins in your `config.toml` while formatting, which keeps requests small. Models, reasoning levels, and Fast mode are listed from what the server or agent reports; reasoning starts at the lowest level, since formatting needs little thought. Use **Test** to check the setup. Online formatting is the fastest way to use a Codex subscription: about 1.7 s through a proxy with Fast and low reasoning, against 5 s or more through an agent. Add any environment variables it needs, such as a proxy API key, in Settings; they are stored in your Keychain. Online and agent formatting use editable instructions instead of the style options. Online formatting is faster and sends much less text, because agents add their own system prompt and tools to every request. Both send your transcript to the provider.
-
-The language lists follow the exact model versions: [Parakeet v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), [Whisper](https://github.com/openai/whisper/blob/main/whisper/tokenizer.py), [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-0.6B), and [S1-mini](https://huggingface.co/superwhisper/s1-mini). The Models page shows each model's full language list and source.
-
-Models are stored in `~/Library/Application Support/Blah/Models` by default. To reuse existing Hex models, choose `~/Library/Application Support/voice-control/models` in Models. Model weights are downloaded separately from the app. See [third-party notices](THIRD_PARTY_NOTICES.md) for the runtimes and model sources.
+The packs are Zipformer2 transducers of about 60 million parameters with 4-bit weights, trained by the tinyasr author. Blah downloads them from the [tinyasr repository](https://github.com/dkaraush/tinyasr#models), where each pack's accuracy is listed, and stores them in `~/Library/Application Support/Blah/Models`. Silero VAD, which tells speech from silence, downloads with the first pack.
 
 ## History
 
@@ -62,25 +62,29 @@ History is stored as JSONL at:
 
 Use the file menu in Transcript History to open it or reveal it in Finder. You can edit entries or delete whole lines with a text editor. Save edits before dictating again.
 
+Settings are in `preferences.json` in the same folder.
+
 ## Build and sign
 
-Requires an Apple silicon Mac, macOS 27, Xcode 27, CMake, Python 3, and OpenSSL available in your shell. Open Xcode once to finish its setup, then run from the cloned repository:
+Requires an Apple silicon Mac, macOS 27, Xcode 27 for the app icon, Rust 1.100 or later, Python 3, and OpenSSL. From the cloned repository:
 
 ```sh
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 ./scripts/run.sh
 ```
 
-This builds, signs, installs into `/Applications/Blah.app`, and launches it. Use `./scripts/build.sh` to build and sign without installing. Run the installed copy: launching from the project folder can cause macOS to hide the app's menu bar icon. The first build downloads and compiles the native inference libraries; later builds reuse them.
+This builds, signs, installs into `/Applications/Blah.app`, and launches it. Use `./scripts/build.sh` to build and sign into `.build/Blah.app` without installing. The first build compiles Rune and takes several minutes.
 
-Signing is automatic. The first build creates your own self-signed development certificate in a private keychain under `~/Library/Application Support/Blah/Signing`. Later builds reuse it so privacy permissions can survive updates. Keep that directory private and intact. No paid Apple Developer account or notarization is needed for this local build. The scripts do not change system certificate trust or your default keychain.
+Signing is automatic. The first build creates your own self-signed development certificate in a private keychain under `~/Library/Application Support/Blah/Signing`. Later builds reuse it so privacy permissions survive updates. Keep that directory private and intact. No paid Apple Developer account or notarization is needed for this local build. The scripts do not change system certificate trust or your default keychain.
+
+For development, `cargo run` starts the app from the terminal, where macOS applies the terminal's privacy permissions. `cargo test` runs the tests. Debug builds can render the settings window without a display:
+
+```sh
+cargo run -- --list-scenes
+cargo run -- --snap settings.png --scene models
+```
+
+Set `RUNE_DIRS_ROOT` to a scratch folder to keep such runs away from your real settings and history.
 
 ## License
 
-[MIT](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for dependencies and model licenses.
-
-## Why can't I just download the binary?
-
-Because I'm not paying Apple $100 a year for this shit. That's what Developer ID signing and notarization would cost, even for a free app. I could ship an unnotarized binary, but you'd still have to deal with macOS security warnings.
-
-Once the build tools above are installed, run `./scripts/run.sh` and you have the app ready. You also get all the source code, so you can see what it does and change whatever you want.
+Blah's own code is [MIT](LICENSE). tinyasr and its models are GPL-3.0-or-later, so a built copy of Blah that you pass on to someone else falls under the GPL as a whole. See [third-party notices](THIRD_PARTY_NOTICES.md).

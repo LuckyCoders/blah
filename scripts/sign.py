@@ -89,11 +89,6 @@ fingerprint = hashlib.sha1(certificate.read_bytes()).hexdigest()
 requirement = f'designated => identifier "{identifier}" and certificate leaf = H"{fingerprint}"'
 try:
     run("security", "unlock-keychain", "-p", password, str(keychain))
-    helper_id = identifier + ".cleanup"
-    helper_requirement = f'designated => identifier "{helper_id}" and certificate leaf = H"{fingerprint}"'
-    run("codesign", "--force", "--sign", fingerprint, "--keychain", str(keychain),
-        "--identifier", helper_id, "--timestamp=none", "--requirements", "=" + helper_requirement,
-        str(app / "Contents/MacOS/BlahCleanup"))
     run("codesign", "--force", "--sign", fingerprint, "--keychain", str(keychain),
         "--timestamp=none", "--requirements", "=" + requirement,
         "--entitlements", str(entitlements), str(app))
