@@ -20,7 +20,7 @@ pub(super) fn page(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let packs = models::CATALOG.iter().filter(|pack| app.ui.browse.is_none_or(|code| pack.speaks(code))).map(|pack| pack_row(app, k, pack));
     let failed = core.download_error.as_ref().map(|error| section(k, "", [problem(k, error)], ""));
     let folder = text(models::directory().display().to_string()).font(k.ty.ui).color(k.c.text_base).wrap().selectable(true).w_full();
-    let reveal = Button::new("Show in Finder").on_press_tx(|app: &mut App, tx| app.core.show_models_folder(tx));
+    let reveal = Button::new(format!("Show in {}", crate::platform::FILES)).on_press_tx(|app: &mut App, tx| app.core.show_models_folder(tx));
     let sections = [section(k, "", [line(k, "Language", filter.current(Some(current)).build(k, layer))], intro), section(k, "", packs, "")];
     form(k, sections.into_iter().chain(failed).chain([section(k, "Storage", [cell(folder), cell(reveal.build(k))], "")]))
 }

@@ -1,6 +1,6 @@
 [package]
 name = "blah"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 publish = false
 description = "A small local dictation app: hold a key, speak, paste the transcript."
@@ -11,13 +11,23 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "dc55e616eab6fbc95
 tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "5144cc9dc6251fc6f451d59f3431e1664ab07fc3" }
 flate2 = "1"
 libc = "0.2"
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "objc2-core-foundation", "NSApplication", "NSEvent", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSSound", "NSStatusBar", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSString", "NSValue"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "objc2-core-foundation", "NSApplication", "NSEvent", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSSound", "NSStatusBar", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSString", "NSValue"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+# Puts the icon into the Windows exe. Build scripts run on the building machine, so only a
+# build on Windows gets it.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 # Cargo does not inherit patches from a git dependency. Keep this list and rev equal to Rune's.
 [patch.crates-io]

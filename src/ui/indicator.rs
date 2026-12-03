@@ -5,12 +5,11 @@ mod bars;
 mod drop;
 
 use crate::app::App;
+use crate::platform;
 use crate::prefs::{DEFAULT_BARS_HEIGHT, DEFAULT_BARS_WIDTH, DropColor, IndicatorStyle};
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSEvent, NSScreen};
 use rune::color::srgb_decode;
 use rune::{
-    AppSpec, Color, Cx, El, Live, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Path, Shape, Spring,
+    AppSpec, Color, Cx, DisplayTarget, El, Live, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Path, Shape, Spring,
     TextStyle, Tx, WindowSpec, canvas, canvas_with, col, el, row, text,
 };
 use std::cell::Cell;
@@ -133,7 +132,7 @@ struct Hud {
 impl Hud {
     fn new() -> Hud {
         // A notched display, for snapshots. A real one replaces it when the indicator shows.
-        let screen = Screen { frame: [0.0, 0.0, 1512.0, 982.0], visible: [0.0, 32.0, 1512.0, 950.0], notch: (185.0, 32.0) };
+        let screen = Screen { display: None, frame: [0.0, 0.0, 1512.0, 982.0], visible: [0.0, 32.0, 1512.0, 950.0], notch: (185.0, 32.0) };
         Hud {
             look: None,
             level: Live::new(0.0),
@@ -160,7 +159,7 @@ impl Hud {
         let shown = self.look.take();
         match &shown {
             None => {
-                let Some(screen) = screen_under_pointer() else { return };
+                let Some(screen) = platform::screen_under_pointer() else { return };
                 (self.screen, self.clock, self.age, self.voice, self.turbulence, self.stir_vel) = (screen, tx.clock(), 0.0, 0.0, 0.0, 0.0);
                 self.wave = [0.0; 24];
                 (self.processing, self.fade) = (processing(look.phase), 1.0);
@@ -172,10 +171,14 @@ impl Hud {
         if shown.as_ref().is_none_or(|shown| (shown.style, shown.position) != (look.style, look.position)) {
             let (level, [x, y, width, height]) = self.screen.place(&look);
             overlay.set_macos_level(level);
+            if let Some(display) = &self.screen.display {
+                overlay.set_display(display.clone());
+            }
             overlay.set_placement(Some(OverlayPlacement::Rect { x, y, width, height }));
         }
         if shown.is_none() {
-            join_every_desktop(overlay);
+            #[cfg(target_os = "macos")]
+            platform::join_every_desktop(overlay.window_number());
             overlay.show();
         }
         self.look = Some(look);
@@ -197,27 +200,16 @@ impl Hud {
     }
 }
 
-/// Makes the indicator's panel appear on every desktop again. Rune sets this when it makes
-/// the panel, but the setting has been seen to be gone later, cause unknown, which leaves the
-/// indicator on the one desktop it last showed on. Rune repairs the panel's desktops before
-/// each show only while the setting is still there, so it is set again first.
-fn join_every_desktop(overlay: &OverlayHandle<Hud>) {
-    use objc2_app_kit::NSWindowCollectionBehavior as Behavior;
-    let (Some(mtm), Some(number)) = (MainThreadMarker::new(), overlay.window_number()) else { return };
-    if let Some(panel) = NSApplication::sharedApplication(mtm).windowWithWindowNumber(number as isize) {
-        // The same set Rune gives its overlays.
-        panel.setCollectionBehavior(Behavior::CanJoinAllSpaces | Behavior::Stationary | Behavior::IgnoresCycle | Behavior::FullScreenAuxiliary | Behavior::CanJoinAllApplications);
-    }
-}
-
-/// A display, in points from the top left of the primary display.
-#[derive(Clone, Copy)]
-struct Screen {
-    frame: [f32; 4],
-    /// The frame without the menu bar and the Dock.
-    visible: [f32; 4],
-    /// The notch's size, or a notch-like area in the menu bar on displays without one.
-    notch: (f32, f32),
+/// The display the indicator shows on, in points.
+pub struct Screen {
+    /// The display the rectangles are measured from the top left of. None measures them from
+    /// the top left of the primary display, which on a Mac reaches every display.
+    pub display: Option<DisplayTarget>,
+    pub frame: [f32; 4],
+    /// The frame without the menu bar and the Dock, or the taskbar.
+    pub visible: [f32; 4],
+    /// The notch's size, or a notch-like area at the top of displays without one.
+    pub notch: (f32, f32),
 }
 
 impl Screen {
@@ -238,36 +230,6 @@ impl Screen {
             }
         }
     }
-}
-
-/// The display under the pointer. Rune can place an overlay there but does not say which
-/// display it chose, where its menu bar and Dock are, or whether it has a notch, so this asks
-/// AppKit. It answers on the main thread only.
-fn screen_under_pointer() -> Option<Screen> {
-    let mtm = MainThreadMarker::new()?;
-    let screens = NSScreen::screens(mtm);
-    // AppKit measures up from the bottom left of the primary display, Rune down from its top left.
-    let primary = screens.iter().next()?.frame().size.height;
-    let pointer = NSEvent::mouseLocation();
-    let holds_pointer = |screen: &NSScreen| {
-        let frame = screen.frame();
-        (frame.origin.x..frame.origin.x + frame.size.width).contains(&pointer.x) && (frame.origin.y..frame.origin.y + frame.size.height).contains(&pointer.y)
-    };
-    let screen = screens.iter().find(|screen| holds_pointer(screen)).or_else(|| NSScreen::mainScreen(mtm))?;
-    let (frame, visible) = (screen.frame(), screen.visibleFrame());
-    let (top, left, right) = (screen.safeAreaInsets().top, screen.auxiliaryTopLeftArea().size.width, screen.auxiliaryTopRightArea().size.width);
-    let notch = if top > 0.0 && left > 0.0 && right > 0.0 {
-        (frame.size.width - left - right, top)
-    } else {
-        let menu_bar = frame.origin.y + frame.size.height - visible.origin.y - visible.size.height;
-        (180.0, menu_bar.max(24.0))
-    };
-    let from_top = |x: f64, y: f64, width: f64, height: f64| [x as f32, (primary - y - height) as f32, width as f32, height as f32];
-    Some(Screen {
-        frame: from_top(frame.origin.x, frame.origin.y, frame.size.width, frame.size.height),
-        visible: from_top(visible.origin.x, visible.origin.y, visible.size.width, visible.size.height),
-        notch: (notch.0 as f32, notch.1 as f32),
-    })
 }
 
 /// Particle colors in sRGB, from one end of the tone range to the other.

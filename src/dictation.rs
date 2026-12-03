@@ -6,14 +6,16 @@
 //! pasted in the order they were spoken.
 
 use crate::app::{App, Permission};
+use crate::clipboard::Clipboard;
 use crate::engine::{self, Engine, Transcript};
 use crate::history::{self, Entry};
-use crate::mac::{self, Clipboard, Key, Sounds};
+use crate::keys::{self, Key};
+use crate::platform::{self, Sounds};
 use crate::models;
 use crate::prefs::{Microphone, Prefs, Sound};
 use crate::replacements::{self, Replacement};
 use crate::ui::indicator::{Indicator, Look, Phase};
-use rune::{AppHandle, AudioInputConfig, AudioInputState, AudioInputStream, MicPermission, Recorder};
+use rune::{AppHandle, AudioInputConfig, AudioInputState, AudioInputStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -66,7 +68,7 @@ impl Permissions {
     }
 
     pub fn read() -> Self {
-        Permissions { microphone: Recorder::permission() == MicPermission::Granted, input_monitoring: mac::input_monitoring_allowed(), accessibility: mac::accessibility_allowed() }
+        platform::permissions()
     }
 }
 
@@ -229,7 +231,7 @@ impl Dictation {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
-        mac::stop_keys();
+        keys::stop();
         self.discard();
         for cancelled in &self.waiting {
             cancelled.store(true, Ordering::Relaxed);
@@ -267,17 +269,17 @@ impl Dictation {
                 if on && !self.listening {
                     self.capturing_key = false;
                     self.app.update(|app, _| app.core.cancel_key_capture());
-                    self.set_notice("Allow Input Monitoring and Accessibility before choosing a key.");
+                    self.set_notice(platform::CANNOT_LISTEN);
                 }
             }
             Event::Prefs(prefs) => {
                 self.prefs = *prefs;
-                mac::set_key(self.prefs.key.code);
+                keys::set_key(self.prefs.key.code);
                 // A changed setting is also the way to retry a model that failed to load.
                 self.model_error = None;
                 self.load_model();
             }
-            Event::RequestPermission(permission) => request(permission),
+            Event::RequestPermission(permission) => platform::request(permission),
             Event::PreviewSound(starting) => {
                 if self.capture.is_none() {
                     let (sound, volume) = if starting { (self.prefs.start_sound, self.prefs.start_volume) } else { (self.prefs.stop_sound, self.prefs.stop_volume) };
@@ -512,15 +514,15 @@ impl Dictation {
         let wanted = self.permissions.all() && (self.engine.is_some() || self.capturing_key);
         if wanted && !self.listening {
             let events = self.events.clone();
-            self.listening = mac::start_keys(move |key| drop(events.send(Event::Key(key))));
-            mac::set_key(self.prefs.key.code);
+            self.listening = keys::start(move |key| drop(events.send(Event::Key(key))));
+            keys::set_key(self.prefs.key.code);
         } else if !wanted && self.listening {
             self.discard();
-            mac::stop_keys();
+            keys::stop();
             self.listening = false;
         }
         if self.listening {
-            mac::capture_key(self.capturing_key);
+            keys::capture_key(self.capturing_key);
         }
     }
 
@@ -534,7 +536,7 @@ impl Dictation {
     fn publish(&mut self) {
         self.sync_keys();
         let recording = self.capture.is_some();
-        mac::ESCAPE_CANCELS.store(recording || self.waiting.iter().any(|cancelled| !cancelled.load(Ordering::Relaxed)), Ordering::Relaxed);
+        keys::ESCAPE_CANCELS.store(recording || self.waiting.iter().any(|cancelled| !cancelled.load(Ordering::Relaxed)), Ordering::Relaxed);
         let ready = self.engine.is_some();
         let text = if self.visible {
             if self.mode == Mode::Locked { "Recording hands-free" } else { "Listening" }
@@ -588,15 +590,6 @@ impl Dictation {
             }
             self.shown = look;
         }
-    }
-}
-
-fn request(permission: Permission) {
-    match permission {
-        Permission::Microphone if Recorder::permission() == MicPermission::Undetermined => Recorder::request_permission(|_| {}),
-        Permission::Microphone => mac::open_privacy("Privacy_Microphone"),
-        Permission::InputMonitoring => mac::request_input_monitoring(),
-        Permission::Accessibility => mac::request_accessibility(),
     }
 }
 

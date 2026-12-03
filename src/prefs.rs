@@ -1,15 +1,17 @@
 //! Settings the person chooses, saved as JSON in the app's data folder.
 
+use crate::platform;
 use crate::replacements::Replacement;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// `~/Library/Application Support/Blah` on macOS. `RUNE_DIRS_ROOT` moves it for isolated runs.
+/// `~/Library/Application Support/Blah` on macOS and `%APPDATA%\Blah` on Windows.
+/// `RUNE_DIRS_ROOT` moves it for isolated runs.
 pub fn data_dir() -> PathBuf {
     rune::dirs::AppDirs::new("Blah").map(|dirs| dirs.data().to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The key held to dictate: a macOS virtual key code and the name shown for it.
+/// The key held to dictate: the system's code for the key and the name shown for it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DictationKey {
     pub code: u16,
@@ -17,10 +19,10 @@ pub struct DictationKey {
 }
 
 impl DictationKey {
-    pub const GLOBE: u16 = 63;
-
-    pub fn globe() -> Self {
-        Self { code: Self::GLOBE, label: "Globe / Fn".into() }
+    /// The key Blah starts with: Globe on a Mac, Right Ctrl on Windows.
+    pub fn standard() -> Self {
+        let (code, label) = platform::DEFAULT_KEY;
+        Self { code, label: label.into() }
     }
 }
 
@@ -59,6 +61,7 @@ impl DropColor {
     pub const ALL: [(DropColor, &str); 3] = [(DropColor::Sky, "Sky"), (DropColor::Sunset, "Sunset"), (DropColor::Emerald, "Emerald")];
 }
 
+/// A system sound. The names are the macOS ones; Windows plays four of its own in their place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Sound {
     Off,
@@ -71,9 +74,15 @@ pub enum Sound {
 impl Sound {
     pub const ALL: [Sound; 5] = [Sound::Off, Sound::Pop, Sound::Tink, Sound::Bottle, Sound::Frog];
 
+    /// The name shown, which is also the sound's file name in the system's folder of sounds.
     pub fn name(self) -> &'static str {
+        let windows = cfg!(windows);
         match self {
             Sound::Off => "Off",
+            Sound::Pop if windows => "Speech On",
+            Sound::Tink if windows => "Speech Off",
+            Sound::Bottle if windows => "Speech Sleep",
+            Sound::Frog if windows => "Ding",
             Sound::Pop => "Pop",
             Sound::Tink => "Tink",
             Sound::Bottle => "Bottle",
@@ -115,7 +124,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            key: DictationKey::globe(),
+            key: DictationKey::standard(),
             microphones: Vec::new(),
             model: "en-ru-uk".into(),
             languages: vec!["en".into()],

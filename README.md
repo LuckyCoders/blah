@@ -1,13 +1,19 @@
 # Blah
 
-![Blah: hold the key, speak while the particle orb appears, then release to insert the transcript into your app.](Artwork/readme/banner.png)
+![Blah: hold the key, speak while the bars move with your voice, then release to insert the transcript into your app.](Artwork/readme/banner.png)
 
-A small local dictation app for macOS, inspired by [Hex](https://github.com/kitlangton/Hex). Hold a key, speak, and Blah pastes the transcript into your app. Transcription runs on your Mac.
+A small local dictation app for macOS and Windows, inspired by [Hex](https://github.com/kitlangton/Hex). Hold a key, speak, and Blah pastes the transcript into your app. Transcription runs on your computer.
 
 Blah is written in Rust. [Rune](https://github.com/anomalyco/rune) draws the interface and [tinyasr](https://github.com/dkaraush/tinyasr) runs the speech models, the same ones Telegram uses for on-device transcription.
 
 > [!WARNING]
 > AI coding agents wrote this application. Use it at your own risk.
+
+## Download
+
+Get the latest build for macOS or Windows from [Releases](https://github.com/kopenkinda/blah/releases).
+
+Neither build is signed by Apple or Microsoft. On a Mac, open Blah once, then choose Open Anyway under Privacy & Security in System Settings. On Windows, choose More info and then Run anyway.
 
 ## Use
 
@@ -25,6 +31,17 @@ Enable Microphone, Input Monitoring, and Accessibility when prompted. Settings o
 The default key is Globe / Fn. Set "Press Globe key to" to "Do Nothing" in macOS Keyboard settings. A plain key such as P is reserved for dictation when pressed alone, and combinations such as Command-P still work. Escape cancels key selection, and Caps Lock cannot be used for hold-to-dictate.
 
 If Blah cannot paste, the transcript stays on the clipboard.
+
+### On Windows
+
+Blah works the same way, with these differences:
+
+- The default key is Right Ctrl. The Windows and Alt keys cannot be the dictation key, because Windows acts on them when they are pressed alone.
+- There is nothing to allow. Blah lives in the notification area, next to the clock.
+- Blah cannot paste into a window that runs as administrator. The transcript stays on the clipboard.
+- The Notch style hangs from the top center of the display. Bars and Drop are drawn without the glass material behind them.
+- The recording sounds are Windows' own: Speech On, Speech Off, Speech Sleep, and Ding.
+- Settings, history, and models are in `%APPDATA%\Blah`.
 
 ## Models
 
@@ -66,7 +83,7 @@ Settings are in `preferences.json` in the same folder.
 
 ## Build and sign
 
-Requires an Apple silicon Mac, macOS 27, Xcode 27 for the app icon, Rust 1.100 or later, Python 3, and OpenSSL. From the cloned repository:
+The Mac build requires an Apple silicon Mac, macOS 27, Xcode 27 for the app icon, Rust 1.100 or later, Python 3, and OpenSSL. From the cloned repository:
 
 ```sh
 ./scripts/run.sh
@@ -84,6 +101,18 @@ cargo run -- --snap settings.png --scene models
 ```
 
 Set `RUNE_DIRS_ROOT` to a scratch folder to keep such runs away from your real settings and history.
+
+### Windows
+
+Requires 64-bit Windows 10 or later and Rust 1.100 or later with the Visual Studio C++ build tools that rustup asks for.
+
+```sh
+cargo build --release
+```
+
+The app is the single file `target\release\blah.exe`. Put it anywhere and open it. It is not signed, so Windows may ask before opening a copy that was downloaded.
+
+A Mac cannot build the Windows app, so GitHub builds and tests it for every pull request and every push to `main`, and keeps the result as `Blah-windows-x64` on the run's page under Actions.
 
 ## License
 

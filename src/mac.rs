@@ -1,17 +1,19 @@
 //! The macOS pieces Rune does not cover: the system-wide key tap, pasting into another app,
-//! privacy permissions, and system sounds.
+//! privacy permissions, system sounds, and the display under the pointer.
 
-use crate::app::KeyCapture;
-use crate::prefs::{DictationKey, Sound};
-use objc2::AnyThread;
+use crate::app::Permission;
+use crate::dictation::Permissions;
+use crate::keys::{self, Stroke};
+use crate::prefs::Sound;
+use crate::ui::indicator::Screen;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSSound, NSStatusBar, NSWorkspace};
+use objc2::{AnyThread, MainThreadMarker};
+use objc2_app_kit::{NSApplication, NSEvent, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSScreen, NSSound, NSStatusBar, NSWorkspace};
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString};
+use rune::{MicPermission, Recorder};
 use std::ffi::{c_ulong, c_void};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 type Ref = *const c_void;
 type TapCallback = unsafe extern "C" fn(proxy: Ref, kind: u32, event: Ref, info: *mut c_void) -> Ref;
@@ -67,18 +69,50 @@ const NUMERIC_PAD: u64 = 0x20_0000;
 const FUNCTION: u64 = 0x80_0000;
 const COMBINED_SESSION_STATE: i32 = 0;
 const PRIVATE_STATE: i32 = -1;
-const ESCAPE: u16 = 53;
 const V: u16 = 9;
+const CAPS_LOCK_KEY: u16 = 57;
+
+pub const ESCAPE: u16 = 53;
+/// The key Blah starts with, and its name.
+pub const DEFAULT_KEY: (u16, &str) = (63, "Globe / Fn");
+/// What the system calls its file browser and its settings app.
+pub const FILES: &str = "Finder";
+pub const SETTINGS: &str = "System Settings";
+/// Where launch at login is approved: the address to open, and its name there.
+pub const LOGIN_ITEMS: (&str, &str) = ("x-apple.systempreferences:com.apple.LoginItems-Settings.extension", "Login Items");
+/// Shown when a dictation key cannot be chosen because the key tap did not start.
+pub const CANNOT_LISTEN: &str = "Allow Input Monitoring and Accessibility before choosing a key.";
+/// macOS tints the menu bar icon itself, so its color does not matter.
+pub const TRAY_COLOR: [u8; 3] = [0, 0, 0];
 
 // Permissions
 
-pub fn accessibility_allowed() -> bool {
+pub fn permissions() -> Permissions {
+    // SAFETY: takes no arguments and only reads the process's access state.
+    let input_monitoring = unsafe { CGPreflightListenEventAccess() };
+    Permissions { microphone: Recorder::permission() == MicPermission::Granted, input_monitoring, accessibility: accessibility_allowed() }
+}
+
+pub fn request(permission: Permission) {
+    match permission {
+        Permission::Microphone if Recorder::permission() == MicPermission::Undetermined => Recorder::request_permission(|_| {}),
+        Permission::Microphone => open_privacy("Privacy_Microphone"),
+        Permission::InputMonitoring => {
+            // SAFETY: takes no arguments; macOS shows its own prompt the first time.
+            unsafe { CGRequestListenEventAccess() };
+            open_privacy("Privacy_ListenEvent");
+        }
+        Permission::Accessibility => request_accessibility(),
+    }
+}
+
+fn accessibility_allowed() -> bool {
     // SAFETY: takes no arguments and only reads the process's trust state.
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
 /// Adds Blah to the Accessibility list, so the person only has to switch it on.
-pub fn request_accessibility() {
+fn request_accessibility() {
     // SAFETY: the key is a constant CFString, which is toll-free bridged with NSString, and the
     // dictionary lives until the call returns.
     unsafe {
@@ -89,18 +123,7 @@ pub fn request_accessibility() {
     open_privacy("Privacy_Accessibility");
 }
 
-pub fn input_monitoring_allowed() -> bool {
-    // SAFETY: takes no arguments and only reads the process's access state.
-    unsafe { CGPreflightListenEventAccess() }
-}
-
-pub fn request_input_monitoring() {
-    // SAFETY: takes no arguments; macOS shows its own prompt the first time.
-    unsafe { CGRequestListenEventAccess() };
-    open_privacy("Privacy_ListenEvent");
-}
-
-pub fn open_privacy(pane: &str) {
+fn open_privacy(pane: &str) {
     open(&format!("x-apple.systempreferences:com.apple.preference.security?{pane}"));
 }
 
@@ -109,8 +132,8 @@ pub fn open(address: &str) {
     let _ = std::process::Command::new("open").arg(address).spawn();
 }
 
-/// The height of the menu bar's items, in points.
-pub fn menu_bar_thickness() -> f32 {
+/// The height of the menu bar's items, in points, which the menu bar icon fills.
+pub fn tray_icon_height() -> f32 {
     NSStatusBar::systemStatusBar().thickness() as f32
 }
 
@@ -120,77 +143,44 @@ pub fn frontmost_app() -> Option<i32> {
 
 // The key tap
 
-/// What the key tap hears.
-pub enum Key {
-    /// The dictation key went down, with the app that was in front.
-    Press { at: f64, target: Option<i32> },
-    Release { at: f64 },
-    /// Another key went down while the dictation key was held: a shortcut, not a dictation.
-    Chord,
-    /// Escape, while `ESCAPE_CANCELS` was set. The press was kept from the app in front.
-    Escape,
-    /// macOS switched the tap off for a moment, so a release may have been missed.
-    Interrupted,
-    /// Progress recording a new dictation key, and the key once one was chosen.
-    Captured(KeyCapture, Option<DictationKey>),
-    CaptureCancelled,
+/// Mach ports and their run loop sources, as addresses so they can live in a static.
+static PORTS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn ports() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+    PORTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Set while Escape has something to cancel. Otherwise Escape reaches the app in front.
-pub static ESCAPE_CANCELS: AtomicBool = AtomicBool::new(false);
-
-struct Tap {
-    key: u16,
-    pressed: bool,
-    /// The key went down with a modifier held, so the press belongs to the app in front.
-    passes_through: bool,
-    suppress_escape: bool,
-    /// Recording a new dictation key: the key held so far.
-    capture: Option<Option<DictationKey>>,
-    /// Mach ports and their run loop sources, as addresses so the tap can live in a static.
-    ports: Vec<(usize, usize)>,
-    sink: Option<Box<dyn Fn(Key) + Send>>,
-}
-
-static TAP: Mutex<Tap> = Mutex::new(Tap { key: DictationKey::GLOBE, pressed: false, passes_through: false, suppress_escape: false, capture: None, ports: Vec::new(), sink: None });
-
-fn tap() -> std::sync::MutexGuard<'static, Tap> {
-    TAP.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Starts listening for the dictation key. False when macOS refuses, which means Input
-/// Monitoring or Accessibility is not allowed.
-pub fn start_keys(sink: impl Fn(Key) + Send + 'static) -> bool {
-    let mut tap = tap();
-    tap.sink = Some(Box::new(sink));
-    if !tap.ports.is_empty() {
+/// Starts the key tap. False when macOS refuses, which means Input Monitoring or
+/// Accessibility is not allowed.
+pub fn listen() -> bool {
+    let mut ports = ports();
+    if !ports.is_empty() {
         return true;
     }
     // Modifier keys are only observed, so Option and Command keep their normal behavior.
     // Ordinary keys need a tap that can keep the dictation key from typing.
     for (events, options) in [((1u64 << KEY_DOWN) | (1 << KEY_UP), 0), (1 << FLAGS_CHANGED, 1)] {
         // SAFETY: the callback is a plain function and uses no context pointer. The port and
-        // source are kept until `stop_keys` releases them.
+        // source are kept until `unlisten` releases them.
         unsafe {
             let port = CGEventTapCreate(1, 0, options, events, on_event, std::ptr::null_mut());
             if port.is_null() {
-                drop(tap);
-                stop_keys();
+                drop(ports);
+                unlisten();
                 return false;
             }
             let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
             CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
             CGEventTapEnable(port, true);
-            tap.ports.push((port as usize, source as usize));
+            ports.push((port as usize, source as usize));
         }
     }
     true
 }
 
-pub fn stop_keys() {
-    let mut tap = tap();
-    for (port, source) in tap.ports.drain(..) {
-        // SAFETY: both were created in `start_keys` and are released exactly once here.
+pub fn unlisten() {
+    for (port, source) in ports().drain(..) {
+        // SAFETY: both were created in `listen` and are released exactly once here.
         unsafe {
             CGEventTapEnable(port as Ref, false);
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source as Ref, kCFRunLoopCommonModes);
@@ -199,46 +189,18 @@ pub fn stop_keys() {
             CFRelease(port as Ref);
         }
     }
-    (tap.pressed, tap.passes_through, tap.suppress_escape, tap.capture) = (false, false, false, None);
-}
-
-pub fn set_key(code: u16) {
-    let mut tap = tap();
-    (tap.key, tap.pressed, tap.passes_through) = (code, false, false);
-}
-
-/// Starts or stops recording a new dictation key instead of dictating.
-pub fn capture_key(on: bool) {
-    let mut tap = tap();
-    if tap.capture.is_some() != on {
-        tap.capture = on.then_some(None);
-        (tap.pressed, tap.passes_through) = (false, false);
-    }
 }
 
 unsafe extern "C" fn on_event(_: Ref, kind: u32, event: Ref, _: *mut c_void) -> Ref {
-    let mut tap = tap();
-    // SAFETY: macOS passes a valid event for the duration of the callback.
-    if unsafe { handle(&mut tap, kind, event) } { event } else { std::ptr::null() }
-}
-
-/// Returns whether the event continues to the app in front.
-unsafe fn handle(tap: &mut Tap, kind: u32, event: Ref) -> bool {
-    let emit = |key: Key| {
-        if let Some(sink) = &tap.sink {
-            sink(key);
-        }
-    };
     if kind == TAP_DISABLED_BY_TIMEOUT || kind == TAP_DISABLED_BY_USER {
-        emit(Key::Interrupted);
-        (tap.pressed, tap.passes_through) = (false, false);
-        for (port, _) in &tap.ports {
-            // SAFETY: the port is alive while it is in `ports`.
+        keys::interrupted();
+        for (port, _) in ports().iter() {
+            // SAFETY: the port is alive while it is in `PORTS`.
             unsafe { CGEventTapEnable(*port as Ref, true) };
         }
-        return true;
+        return event;
     }
-    // SAFETY: reading fields of the event macOS passed in.
+    // SAFETY: macOS passes a valid event for the duration of the callback.
     let (code, flags, repeat, at) = unsafe {
         (
             CGEventGetIntegerValueField(event, FIELD_KEYCODE) as u16,
@@ -248,83 +210,15 @@ unsafe fn handle(tap: &mut Tap, kind: u32, event: Ref) -> bool {
         )
     };
     let down = if kind == FLAGS_CHANGED { modifier_is_down(code, flags) } else { kind == KEY_DOWN };
-    // Modifiers held besides the key itself.
-    let held = flags & (COMMAND | CONTROL | OPTION | SHIFT) & !own_modifier(code);
+    let modified = flags & (COMMAND | CONTROL | OPTION | SHIFT) & !own_modifier(code) != 0;
+    // SAFETY: the event is valid for the callback.
+    let passes = keys::stroke(Stroke { code, down, repeat, modified, at }, || unsafe { key_label(code, flags, event) });
+    if passes { event } else { std::ptr::null() }
+}
 
-    if let Some(candidate) = &mut tap.capture {
-        // Every key is kept from the app in front while one is being chosen.
-        let mut message = None;
-        let mut chosen = None;
-        if code == ESCAPE && kind == KEY_DOWN {
-            tap.capture = None;
-            emit(Key::CaptureCancelled);
-            return false;
-        } else if code == 57 {
-            *candidate = None;
-            message = Some("Caps Lock can't be used for hold-to-dictate.");
-        } else if !down {
-            // The key is chosen on release, so the recorded press cannot start a dictation.
-            chosen = candidate.take_if(|candidate| candidate.code == code);
-            if chosen.is_none() {
-                return false;
-            }
-        } else if repeat {
-            return false;
-        } else if held != 0 || candidate.as_ref().is_some_and(|candidate| candidate.code != code) {
-            *candidate = None;
-            message = Some("Choose a single key, without a key combination.");
-        } else {
-            // SAFETY: the event is valid for the callback.
-            *candidate = Some(DictationKey { code, label: unsafe { key_label(code, flags, event) } });
-        }
-        let capture = KeyCapture { candidate: candidate.as_ref().map(|key| key.label.clone()), message: message.map(str::to_owned) };
-        if chosen.is_some() {
-            tap.capture = None;
-        }
-        emit(Key::Captured(capture, chosen));
-        return false;
-    }
-
-    if code == ESCAPE {
-        if kind == KEY_UP && tap.suppress_escape {
-            tap.suppress_escape = false;
-            return false;
-        }
-        if down {
-            if tap.suppress_escape {
-                return false;
-            }
-            if !repeat && ESCAPE_CANCELS.load(Ordering::Relaxed) {
-                emit(Key::Escape);
-                tap.suppress_escape = true;
-                return false;
-            }
-        }
-    }
-    if code != tap.key {
-        if down && tap.pressed && !tap.passes_through {
-            emit(Key::Chord);
-        }
-        return true;
-    }
-    if repeat || down == tap.pressed {
-        return tap.passes_through;
-    }
-    tap.pressed = down;
-    if down {
-        tap.passes_through = held != 0;
-        if tap.passes_through {
-            return true;
-        }
-        emit(Key::Press { at, target: frontmost_app() });
-    } else {
-        if tap.passes_through {
-            tap.passes_through = false;
-            return true;
-        }
-        emit(Key::Release { at });
-    }
-    false
+/// Why a key cannot be the dictation key, if it cannot.
+pub fn refused(code: u16) -> Option<&'static str> {
+    (code == CAPS_LOCK_KEY).then_some("Caps Lock can't be used for hold-to-dictate.")
 }
 
 /// Whether a modifier key is down, from the device-specific flag bits in IOKit's IOLLEvent.h,
@@ -332,7 +226,7 @@ unsafe fn handle(tap: &mut Tap, kind: u32, event: Ref) -> bool {
 fn modifier_is_down(code: u16, flags: u64) -> bool {
     let mask = match code {
         63 => FUNCTION,
-        57 => CAPS_LOCK,
+        CAPS_LOCK_KEY => CAPS_LOCK,
         54 => 0x10,
         55 => 0x08,
         56 => 0x02,
@@ -384,125 +278,75 @@ unsafe fn key_label(code: u16, flags: u64, event: Ref) -> String {
 // Pasting
 
 /// Every flavor of every clipboard item, to put back after a paste.
-type Snapshot = Vec<Vec<(Retained<NSString>, Retained<NSData>)>>;
+pub type Snapshot = Vec<Vec<(Retained<NSString>, Retained<NSData>)>>;
 
-pub struct Cancelled;
-
-/// Pastes transcripts through the clipboard and puts the person's clipboard back afterwards.
-#[derive(Default)]
-pub struct Clipboard {
-    /// The clipboard as it was when the key went down, with its change count.
-    prepared: Option<(isize, Snapshot)>,
-    /// The person's clipboard while a transcript sits on it, the change count the transcript
-    /// has, and when to put it back.
-    pending: Option<(Snapshot, isize, Instant)>,
+/// A number that changes whenever the clipboard does.
+pub fn clipboard_revision() -> isize {
+    NSPasteboard::generalPasteboard().changeCount()
 }
 
-impl Clipboard {
-    /// Reading every flavor can make other apps render large data, so this runs when the key
-    /// goes down instead of between release and paste.
-    pub fn prepare(&mut self) {
-        let pasteboard = NSPasteboard::generalPasteboard();
-        if self.pending.is_none() && self.prepared.as_ref().is_none_or(|(count, _)| *count != pasteboard.changeCount()) {
-            self.prepared = Some((pasteboard.changeCount(), snapshot(&pasteboard)));
-        }
-    }
-
-    pub fn copy(text: &str) {
-        let pasteboard = NSPasteboard::generalPasteboard();
-        pasteboard.clearContents();
-        // SAFETY: the type is a constant string AppKit exports.
-        pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
-    }
-
-    /// Pastes `text` into `target` if it is still the app in front. Otherwise the text stays
-    /// on the clipboard and this returns false.
-    pub fn paste(&mut self, text: &str, target: Option<i32>, cancelled: &AtomicBool) -> Result<bool, Cancelled> {
-        let check = || if cancelled.load(Ordering::Relaxed) { Err(Cancelled) } else { Ok(()) };
-        let modifiers_held = || {
-            // SAFETY: reads the current modifier state.
-            unsafe { CGEventSourceFlagsState(COMBINED_SESSION_STATE) & (COMMAND | OPTION | CONTROL | SHIFT | FUNCTION) != 0 }
-        };
-        // Hands-free recording ends on key down. Wait for the key to come up before Command-V.
-        for _ in 0..100 {
-            check()?;
-            if !modifiers_held() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        check()?;
-        let in_front = |target: i32| frontmost_app() == Some(target) && !modifiers_held();
-        let Some(target) = target.filter(|&target| accessibility_allowed() && target != std::process::id() as i32 && in_front(target)) else {
-            Self::copy(text);
-            return Ok(false);
-        };
-        let pasteboard = NSPasteboard::generalPasteboard();
-        let count = pasteboard.changeCount();
-        // A paste that lands while the last transcript is still on the clipboard must put back
-        // what the person had, not that transcript.
-        let previous = match (self.pending.take(), self.prepared.take()) {
-            (Some((items, pending, _)), _) if pending == count => items,
-            (_, Some((prepared, items))) if prepared == count => items,
-            _ => snapshot(&pasteboard),
-        };
-        check()?;
-        Self::copy(text);
-        let revision = pasteboard.changeCount();
-        if !in_front(target) {
-            return Ok(false);
-        }
-        check()?;
-        // SAFETY: the source and events are created, posted, and released here.
-        unsafe {
-            let source = CGEventSourceCreate(PRIVATE_STATE);
-            for down in [true, false] {
-                let event = CGEventCreateKeyboardEvent(source, V, down);
-                if !event.is_null() {
-                    CGEventSetFlags(event, COMMAND);
-                    CGEventPostToPid(target, event);
-                    CFRelease(event);
-                }
-            }
-            if !source.is_null() {
-                CFRelease(source);
-            }
-        }
-        // The app needs a moment to read the transcript before the clipboard changes back.
-        self.pending = Some((previous, revision, Instant::now() + Duration::from_millis(500)));
-        Ok(true)
-    }
-
-    /// When the person's clipboard should be put back.
-    pub fn restore_at(&self) -> Option<Instant> {
-        self.pending.as_ref().map(|(_, _, due)| *due)
-    }
-
-    /// Puts the person's clipboard back, unless they copied something else in the meantime.
-    pub fn restore(&mut self) {
-        let Some((items, revision, _)) = self.pending.take() else { return };
-        let pasteboard = NSPasteboard::generalPasteboard();
-        if pasteboard.changeCount() != revision {
-            return;
-        }
-        pasteboard.clearContents();
-        let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
-            .into_iter()
-            .map(|flavors| {
-                let item = NSPasteboardItem::new();
-                for (flavor, data) in flavors {
-                    item.setData_forType(&data, &flavor);
-                }
-                ProtocolObject::from_retained(item)
-            })
-            .collect();
-        pasteboard.writeObjects(&NSArray::from_retained_slice(&items));
-    }
+/// Everything on the clipboard, or None when macOS could not read it.
+pub fn snapshot() -> Option<Snapshot> {
+    let items = NSPasteboard::generalPasteboard().pasteboardItems()?;
+    Some(items.iter().map(|item| item.types().iter().filter_map(|flavor| item.dataForType(&flavor).map(|data| (flavor, data))).collect()).collect())
 }
 
-fn snapshot(pasteboard: &NSPasteboard) -> Snapshot {
-    let Some(items) = pasteboard.pasteboardItems() else { return Vec::new() };
-    items.iter().map(|item| item.types().iter().filter_map(|flavor| item.dataForType(&flavor).map(|data| (flavor, data))).collect()).collect()
+/// Puts `items` back on the clipboard, unless it changed since `revision`.
+pub fn put_back(items: Snapshot, revision: isize) {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    if pasteboard.changeCount() != revision {
+        return;
+    }
+    pasteboard.clearContents();
+    let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
+        .into_iter()
+        .map(|flavors| {
+            let item = NSPasteboardItem::new();
+            for (flavor, data) in flavors {
+                item.setData_forType(&data, &flavor);
+            }
+            ProtocolObject::from_retained(item)
+        })
+        .collect();
+    pasteboard.writeObjects(&NSArray::from_retained_slice(&items));
+}
+
+/// Puts `text` on the clipboard. False when the clipboard did not take it.
+pub fn copy(text: &str) -> bool {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // SAFETY: the type is a constant string AppKit exports.
+    pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+}
+
+pub fn modifiers_held() -> bool {
+    // SAFETY: reads the current modifier state.
+    unsafe { CGEventSourceFlagsState(COMBINED_SESSION_STATE) & (COMMAND | OPTION | CONTROL | SHIFT | FUNCTION) != 0 }
+}
+
+/// Whether Blah may send keys to other apps.
+pub fn can_paste() -> bool {
+    accessibility_allowed()
+}
+
+/// Sends Command-V to the app `target`. True when it was sent.
+pub fn send_paste(target: i32) -> bool {
+    // SAFETY: the source and events are created, posted, and released here.
+    unsafe {
+        let source = CGEventSourceCreate(PRIVATE_STATE);
+        for down in [true, false] {
+            let event = CGEventCreateKeyboardEvent(source, V, down);
+            if !event.is_null() {
+                CGEventSetFlags(event, COMMAND);
+                CGEventPostToPid(target, event);
+                CFRelease(event);
+            }
+        }
+        if !source.is_null() {
+            CFRelease(source);
+        }
+    }
+    true
 }
 
 // Sounds
@@ -530,42 +374,48 @@ impl Sounds {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
+// The indicator's display
 
-    #[test]
-    fn the_dictation_key_is_kept_from_other_apps_only_when_pressed_alone() {
-        let heard = Arc::new(Mutex::new(Vec::new()));
-        let sink = heard.clone();
-        let name = |key: Key| match key {
-            Key::Press { .. } => "press",
-            Key::Release { .. } => "release",
-            Key::Chord => "chord",
-            Key::Escape => "escape",
-            _ => "other",
-        };
-        let mut tap = Tap { key: 35, pressed: false, passes_through: false, suppress_escape: false, capture: None, ports: Vec::new(), sink: Some(Box::new(move |key| sink.lock().unwrap().push(name(key)))) };
-        // Returns whether the event reached the app in front.
-        let mut send = |code: u16, down: bool, flags: u64| unsafe {
-            let event = CGEventCreateKeyboardEvent(std::ptr::null(), code, down);
-            CGEventSetFlags(event, flags);
-            let passed = handle(&mut tap, if down { KEY_DOWN } else { KEY_UP }, event);
-            CFRelease(event);
-            passed
-        };
-        // P alone starts and ends a dictation, and types nothing.
-        assert!(!send(35, true, 0) && !send(35, false, 0));
-        // Command-P is still Print.
-        assert!(send(35, true, COMMAND) && send(35, false, COMMAND));
-        // Another key while P is held makes it a shortcut, and that key is typed.
-        assert!(!send(35, true, 0) && send(0, true, 0) && !send(35, false, 0));
-        // Escape belongs to the app in front unless a dictation can be cancelled.
-        assert!(send(ESCAPE, true, 0) && send(ESCAPE, false, 0));
-        ESCAPE_CANCELS.store(true, Ordering::Relaxed);
-        assert!(!send(ESCAPE, true, 0) && !send(ESCAPE, false, 0));
-        ESCAPE_CANCELS.store(false, Ordering::Relaxed);
-        assert_eq!(*heard.lock().unwrap(), ["press", "release", "press", "chord", "release", "escape"]);
+/// The display under the pointer, in points from the top left of the primary display. Rune
+/// can place an overlay there but does not say which display it chose, where its menu bar and
+/// Dock are, or whether it has a notch, so this asks AppKit. It answers on the main thread only.
+pub fn screen_under_pointer() -> Option<Screen> {
+    let mtm = MainThreadMarker::new()?;
+    let screens = NSScreen::screens(mtm);
+    // AppKit measures up from the bottom left of the primary display, Rune down from its top left.
+    let primary = screens.iter().next()?.frame().size.height;
+    let pointer = NSEvent::mouseLocation();
+    let holds_pointer = |screen: &NSScreen| {
+        let frame = screen.frame();
+        (frame.origin.x..frame.origin.x + frame.size.width).contains(&pointer.x) && (frame.origin.y..frame.origin.y + frame.size.height).contains(&pointer.y)
+    };
+    let screen = screens.iter().find(|screen| holds_pointer(screen)).or_else(|| NSScreen::mainScreen(mtm))?;
+    let (frame, visible) = (screen.frame(), screen.visibleFrame());
+    let (top, left, right) = (screen.safeAreaInsets().top, screen.auxiliaryTopLeftArea().size.width, screen.auxiliaryTopRightArea().size.width);
+    let notch = if top > 0.0 && left > 0.0 && right > 0.0 {
+        (frame.size.width - left - right, top)
+    } else {
+        let menu_bar = frame.origin.y + frame.size.height - visible.origin.y - visible.size.height;
+        (180.0, menu_bar.max(24.0))
+    };
+    let from_top = |x: f64, y: f64, width: f64, height: f64| [x as f32, (primary - y - height) as f32, width as f32, height as f32];
+    Some(Screen {
+        display: None,
+        frame: from_top(frame.origin.x, frame.origin.y, frame.size.width, frame.size.height),
+        visible: from_top(visible.origin.x, visible.origin.y, visible.size.width, visible.size.height),
+        notch: (notch.0 as f32, notch.1 as f32),
+    })
+}
+
+/// Makes the indicator's panel, by its window number, appear on every desktop again. Rune sets
+/// this when it makes the panel, but the setting has been seen to be gone later, cause unknown,
+/// which leaves the indicator on the one desktop it last showed on. Rune repairs the panel's
+/// desktops before each show only while the setting is still there, so it is set again first.
+pub fn join_every_desktop(panel: Option<u32>) {
+    use objc2_app_kit::NSWindowCollectionBehavior as Behavior;
+    let (Some(mtm), Some(number)) = (MainThreadMarker::new(), panel) else { return };
+    if let Some(panel) = NSApplication::sharedApplication(mtm).windowWithWindowNumber(number as isize) {
+        // The same set Rune gives its overlays.
+        panel.setCollectionBehavior(Behavior::CanJoinAllSpaces | Behavior::Stationary | Behavior::IgnoresCycle | Behavior::FullScreenAuxiliary | Behavior::CanJoinAllApplications);
     }
 }

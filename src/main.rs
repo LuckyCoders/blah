@@ -1,14 +1,22 @@
 //! Blah: hold a key, speak, and the transcript is pasted into the app in front.
 //!
-//! The app lives in the menu bar. `dictation` does the work on its own thread, `ui` draws the
-//! settings window and the recording indicator, and `app` is the state between them.
+//! The app lives in the menu bar, or the notification area on Windows. `dictation` does the
+//! work on its own thread, `ui` draws the settings window and the recording indicator, and
+//! `app` is the state between them. `platform` is what each system does in its own way.
+
+// A release build opens no console window on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod clipboard;
 mod dictation;
 mod engine;
 mod history;
-mod mac;
+mod keys;
 mod models;
+#[cfg_attr(target_os = "macos", path = "mac.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+mod platform;
 mod prefs;
 mod replacements;
 mod ui;
@@ -21,6 +29,15 @@ fn main() {
     // Rune's tooling flags render the window without a display. Nothing may listen, record, or
     // touch the menu bar then.
     let headless = std::env::args().skip(1).any(|argument| argument.starts_with("--"));
+    // Opening Blah again on Windows starts a second copy. It hands over to the first, which
+    // shows Settings, so two copies never listen for the key at once.
+    #[cfg(windows)]
+    if !headless && !rune::single_instance("com.dk.blah") {
+        return;
+    }
+    // The exe's own icon, which `build.rs` puts there, is the window's and the taskbar's too.
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
     let mut app = rune::App::new(AppSpec::<App> {
         min_size: Some(ui::settings::MIN_SIZE),
         scenes: ui::SCENES,
@@ -68,7 +85,7 @@ fn main() {
     let tray = Tray::new(TraySpec::new("com.dk.blah", "Blah", menu_bar_icon()).tooltip("Blah").menu(menu), move |event| match event {
         TrayEvent::Menu(item) => match item.as_str() {
             // The app in front when the menu opened is where the transcript goes.
-            "paste" => drop(tray_events.send(Event::PasteLast(mac::frontmost_app()))),
+            "paste" => drop(tray_events.send(Event::PasteLast(platform::frontmost_app()))),
             "settings" => tray_handle.update(|app, _| app.core.show_settings()),
             "quit" => tray_handle.quit(),
             _ => {}
@@ -92,13 +109,13 @@ fn on_key(_: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// A face speaking sound waves, 22 by 18 points, drawn at twice that for sharp displays.
-/// macOS tints template images for light and dark menu bars.
+/// macOS tints template images for light and dark menu bars. Windows shows the color given.
 fn menu_bar_icon() -> TrayIcon {
     const SCALE: f32 = 2.0;
     const SAMPLES: u32 = 4;
     // Rune stretches the image to the menu bar's height, so the image is that tall and the
     // drawing sits in its middle at its own size.
-    let thickness = mac::menu_bar_thickness().max(18.0);
+    let thickness = platform::tray_icon_height().max(18.0);
     let (width, height) = (44u32, (thickness * SCALE).round() as u32);
     let top = (thickness - 18.0) / 2.0;
     let covered = |x: f32, y: f32| {
@@ -123,7 +140,8 @@ fn menu_bar_icon() -> TrayIcon {
             let (x, y) = ((column as f32 + offset(sample % SAMPLES)) / SCALE, (row as f32 + offset(sample / SAMPLES)) / SCALE);
             hits += covered(x, y) as u32;
         }
-        pixel[3] = (hits * 255 / (SAMPLES * SAMPLES)) as u8;
+        let [red, green, blue] = platform::TRAY_COLOR;
+        pixel.copy_from_slice(&[red, green, blue, (hits * 255 / (SAMPLES * SAMPLES)) as u8]);
     }
     TrayIcon::rgba(width, height, pixels).template(true)
 }

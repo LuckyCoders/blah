@@ -1,10 +1,10 @@
 //! The settings window's state: what it shows and what it can do. Views read `Core` and call
-//! its methods; they never talk to the dictation thread, the disk, or macOS themselves.
+//! its methods; they never talk to the dictation thread, the disk, or the system themselves.
 
 use crate::dictation::{Event, Status};
 use crate::history::{self, Entry};
-use crate::mac;
 use crate::models::{self, Pack};
+use crate::platform;
 use crate::prefs::{DictationKey, Microphone, Prefs};
 use crate::ui;
 use rune::login_item::{LoginItemStatus, login_item_status, set_login_item};
@@ -56,7 +56,7 @@ pub struct KeyCapture {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Login {
     pub enabled: bool,
-    /// macOS wants the person to allow Blah under Login Items.
+    /// The system wants the person to allow Blah to launch at login, in its settings.
     pub needs_approval: bool,
     pub error: Option<String>,
 }
@@ -285,9 +285,9 @@ impl Core {
         self.send(Event::RequestPermission(permission));
     }
 
-    /// Opens a pane of System Settings by its `x-apple.systempreferences:` address.
+    /// Opens a pane of the system's settings by its address.
     pub fn open_system_settings(&self, pane: &str) {
-        mac::open(pane);
+        platform::open(pane);
     }
 
     fn refresh_login(&mut self) {
@@ -334,7 +334,7 @@ impl Core {
 
     pub fn reset_key(&mut self) {
         if !self.status.busy {
-            self.change(|prefs| prefs.key = DictationKey::globe());
+            self.change(|prefs| prefs.key = DictationKey::standard());
         }
     }
 
@@ -363,7 +363,7 @@ impl Core {
         }
     }
 
-    /// Opens `history.jsonl` in the person's editor, or shows it in Finder.
+    /// Opens `history.jsonl` in the person's editor, or shows it in its folder.
     pub fn open_history(&mut self, reveal: bool, tx: &mut Tx) {
         if !history::path().exists() {
             let _ = std::fs::create_dir_all(crate::prefs::data_dir());

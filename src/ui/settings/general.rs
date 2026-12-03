@@ -4,13 +4,13 @@
 use super::{CHECK_CIRCLE, PLAY, RESET, caption, cell, form, line, problem, section, select};
 use crate::app::{App, Permission};
 use crate::models;
+use crate::platform;
 use crate::prefs::{BARS_HEIGHT_RANGE, BARS_WIDTH_RANGE, DictationKey, DropColor, IndicatorStyle, Sound};
 use crate::ui::{Page, go};
 use rune::color::srgb_decode;
 use rune::{Color, El, Shape, ShapeGradient, canvas, col, el, icon, row, text};
 use rune_kit::{Button, Checkbox, IconButton, Kit, SegmentedControl, Slider, Switch, glyphs};
 
-const LOGIN_ITEMS: &str = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
 const KEYBOARD: &str = "x-apple.systempreferences:com.apple.Keyboard-Settings.extension";
 /// Positions as `Prefs::position` numbers them.
 const POSITIONS: [&str; 9] = ["Top left", "Top center", "Top right", "Center left", "Center", "Center right", "Bottom left", "Bottom center", "Bottom right"];
@@ -24,10 +24,11 @@ pub(super) fn page(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 fn login(app: &App, k: &Kit) -> El {
     let login = &app.core.login;
     let toggle = Switch::new(login.enabled).label("Launch at login").hide_label().on_toggle(|app: &mut App| app.core.set_launch_at_login(!app.core.login.enabled));
-    let approve = Button::new("Open System Settings…").on_press(|app: &mut App| app.core.open_system_settings(LOGIN_ITEMS));
+    let (address, list) = platform::LOGIN_ITEMS;
+    let approve = Button::new(format!("Open {}…", platform::SETTINGS)).on_press(move |app: &mut App| app.core.open_system_settings(address));
     let rows = [line(k, "Launch at login", toggle.build(k))]
         .into_iter()
-        .chain(login.needs_approval.then(|| line(k, "Allow Blah in Login Items", approve.build(k))))
+        .chain(login.needs_approval.then(|| line(k, &format!("Allow Blah in {list}"), approve.build(k))))
         .chain(login.error.as_ref().map(|error| problem(k, error)));
     section(k, "", rows, "")
 }
@@ -63,20 +64,23 @@ fn keyboard(app: &App, k: &Kit) -> El {
         }
         None => {
             let record = Button::new(key.label.clone()).help("Record a dictation key").disabled(busy).on_press(|app: &mut App| app.core.begin_key_capture());
-            let reset = (key.code != DictationKey::GLOBE).then(|| {
-                let reset = IconButton::new(&RESET).label("Reset dictation key to Globe / Fn").help("Reset to Globe / Fn");
+            let standard = DictationKey::standard();
+            let reset = (key.code != standard.code).then(|| {
+                let reset = IconButton::new(&RESET).label(format!("Reset dictation key to {}", standard.label)).help(format!("Reset to {}", standard.label));
                 reset.disabled(busy).on_press(|app: &mut App| app.core.reset_key()).build(k)
             });
             let record = record.build(k).label(format!("Record dictation key: {}", key.label));
             line(k, "Dictation key", row().gap(8.0).center_y().child(record).children(reset))
         }
     };
-    let settings = Button::new("Open Keyboard Settings…").on_press(|app: &mut App| app.core.open_system_settings(KEYBOARD));
-    let footer = match key.code {
-        DictationKey::GLOBE => "Set Press Globe key to Do Nothing in macOS Keyboard settings.".to_owned(),
-        _ => format!("{} is reserved for dictation when pressed on its own.", key.label),
+    // Only the Globe key needs a system setting changed, and only a Mac has one.
+    let mac = cfg!(target_os = "macos");
+    let settings = mac.then(|| cell(Button::new("Open Keyboard Settings…").on_press(|app: &mut App| app.core.open_system_settings(KEYBOARD)).build(k)));
+    let footer = match mac && key.code == DictationKey::standard().code {
+        true => "Set Press Globe key to Do Nothing in macOS Keyboard settings.".to_owned(),
+        false => format!("{} is reserved for dictation when pressed on its own.", key.label),
     };
-    section(k, "Keyboard", [recorder, cell(settings.build(k))], &footer)
+    section(k, "Keyboard", [recorder].into_iter().chain(settings), &footer)
 }
 
 fn microphones(app: &App, k: &Kit) -> El {
@@ -159,7 +163,11 @@ fn sounds(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         let readout = row().w(42.0).justify_end().child(text(percent).font(k.ty.ui).color(k.c.text_muted));
         rows.push(line(k, &format!("{name} volume"), row().gap(8.0).center_y().child(slider.build(k)).child(readout)));
     }
-    section(k, "Recording sounds", rows, "macOS sounds when recording starts and stops. Volume is relative to your Mac's output level.")
+    let footer = match cfg!(windows) {
+        true => "Windows sounds when recording starts and stops. Volume is relative to your PC's output level.",
+        false => "macOS sounds when recording starts and stops. Volume is relative to your Mac's output level.",
+    };
+    section(k, "Recording sounds", rows, footer)
 }
 
 fn indicator(app: &App, k: &Kit) -> El {

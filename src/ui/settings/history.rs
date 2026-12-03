@@ -23,7 +23,7 @@ pub(super) fn page(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     };
     let menu = Menu::new(FILE_MENU).label("History file").trigger(file.build(k)).open(app.ui.open == Some(FILE_MENU)).on_close(|app: &mut App| app.ui.open = None);
-    let menu = menu.item(MenuItem::new("Open history file").on_select_tx(open(false))).item(MenuItem::new("Show in Finder").on_select_tx(open(true)));
+    let menu = menu.item(MenuItem::new("Open history file").on_select_tx(open(false))).item(MenuItem::new(format!("Show in {}", crate::platform::FILES)).on_select_tx(open(true)));
     let search = el().grow(1.0).min_w(0.0).child(search.on_edit(|app: &mut App| &mut app.ui.search).build(k));
     let bar = row().w_full().padding(16.0).gap(8.0).center_y().child(search).child(refresh.build(k)).child(menu.build(k, layer));
 

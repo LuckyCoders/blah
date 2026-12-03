@@ -90,34 +90,43 @@ pub fn append(entry: Entry) -> Result<Vec<Entry>, String> {
 }
 
 fn now() -> String {
-    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as libc::time_t);
-    // SAFETY: gmtime_r and strftime write only into the buffers passed to them.
-    unsafe {
-        let mut parts: libc::tm = std::mem::zeroed();
-        libc::gmtime_r(&seconds, &mut parts);
-        format_time(&parts, c"%Y-%m-%dT%H:%M:%SZ")
-    }
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64);
+    let t = calendar(seconds, false);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
 }
 
 fn local_time(iso: &str) -> Option<String> {
-    let numbers: Vec<i32> = iso.split(|c: char| !c.is_ascii_digit()).filter(|part| !part.is_empty()).take(6).map(|part| part.parse().ok()).collect::<Option<_>>()?;
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let numbers: Vec<i64> = iso.split(|c: char| !c.is_ascii_digit()).filter(|part| !part.is_empty()).take(6).map(|part| part.parse().ok()).collect::<Option<_>>()?;
     let [year, month, day, hour, minute, second] = numbers[..] else { return None };
-    // SAFETY: timegm and localtime_r read and write only the structs passed to them.
-    unsafe {
-        let mut parts: libc::tm = std::mem::zeroed();
-        (parts.tm_year, parts.tm_mon, parts.tm_mday) = (year - 1900, month - 1, day);
-        (parts.tm_hour, parts.tm_min, parts.tm_sec) = (hour, minute, second);
-        let seconds = libc::timegm(&mut parts);
-        libc::localtime_r(&seconds, &mut parts);
-        Some(format_time(&parts, c"%b %e, %Y at %H:%M").replace("  ", " "))
-    }
+    // Days from 1970 to the date, counting years from March so a leap day ends its year.
+    let (year, month) = if month <= 2 { (year - 1, month + 9) } else { (year, month - 3) };
+    let (era, year) = (year.div_euclid(400), year.rem_euclid(400));
+    let days = era * 146_097 + year * 365 + year / 4 - year / 100 + (153 * month + 2) / 5 + day - 1 - 719_468;
+    let t = calendar(days * 86_400 + hour * 3_600 + minute * 60 + second, true);
+    Some(format!("{} {}, {} at {:02}:{:02}", MONTHS.get(t.tm_mon as usize)?, t.tm_mday, t.tm_year + 1900, t.tm_hour, t.tm_min))
 }
 
-unsafe fn format_time(parts: &libc::tm, format: &std::ffi::CStr) -> String {
-    let mut buffer = [0u8; 64];
-    // SAFETY: the buffer length is passed, and strftime returns how many bytes it wrote.
-    let written = unsafe { libc::strftime(buffer.as_mut_ptr().cast(), buffer.len(), format.as_ptr(), parts) };
-    String::from_utf8_lossy(&buffer[..written]).into_owned()
+/// The calendar fields of a time in seconds since 1970, in UTC or the local time zone.
+fn calendar(seconds: i64, local: bool) -> libc::tm {
+    let seconds = seconds as libc::time_t;
+    // SAFETY: each call reads the time and writes only the struct passed to it.
+    unsafe {
+        let mut parts: libc::tm = std::mem::zeroed();
+        #[cfg(unix)]
+        if local {
+            libc::localtime_r(&seconds, &mut parts);
+        } else {
+            libc::gmtime_r(&seconds, &mut parts);
+        }
+        #[cfg(windows)]
+        if local {
+            libc::localtime_s(&mut parts, &seconds);
+        } else {
+            libc::gmtime_s(&mut parts, &seconds);
+        }
+        parts
+    }
 }
 
 #[cfg(test)]

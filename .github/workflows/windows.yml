@@ -1,0 +1,33 @@
+# Builds and tests Blah on Windows, where it cannot be built from a Mac, and keeps the app
+# as a download on the run's page.
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: Check that the app starts and keeps running
+        run: |
+          $app = Start-Process target/release/blah.exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($app.HasExited) { throw "Blah exited with code $($app.ExitCode) soon after starting." }
+          Stop-Process -Id $app.Id
+      - name: Collect the app and its licenses
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/blah.exe dist/Blah.exe
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Blah-windows-x64
+          path: dist
