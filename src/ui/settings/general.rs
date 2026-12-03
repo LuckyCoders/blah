@@ -18,7 +18,7 @@ const POSITIONS: [&str; 9] = ["Top left", "Top center", "Top right", "Center lef
 pub(super) fn page(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let access = (!app.core.status.permissions.all()).then(|| access(app, k));
     let (model, sounds) = (model(app, k, layer), sounds(app, k, layer));
-    form(k, [login(app, k)].into_iter().chain(access).chain([keyboard(app, k), microphones(app, k), model, sounds, indicator(app, k)]))
+    form(k, [login(app, k)].into_iter().chain(access).chain([keyboard(app, k), live(app, k), microphones(app, k), model, sounds, indicator(app, k)]))
 }
 
 fn login(app: &App, k: &Kit) -> El {
@@ -81,6 +81,16 @@ fn keyboard(app: &App, k: &Kit) -> El {
         false => format!("{} is reserved for dictation when pressed on its own.", key.label),
     };
     section(k, "Keyboard", [recorder].into_iter().chain(settings), &footer)
+}
+
+fn live(app: &App, k: &Kit) -> El {
+    let on = app.core.prefs.live;
+    let toggle = Switch::new(on).label("Live input").hide_label().disabled(app.core.status.busy).on_toggle(|app: &mut App| app.core.change(|prefs| prefs.live = !prefs.live));
+    let footer = match cfg!(windows) {
+        true => "Types the words into your app as you speak and corrects them as it hears more. Your dictation key is then Blah's alone, even if it is Ctrl or Shift. Off, the whole transcript is pasted when you finish.",
+        false => "Types the words into your app as you speak and corrects them as it hears more. Off, the whole transcript is pasted when you finish.",
+    };
+    section(k, "", [line(k, "Live input", toggle.build(k))], footer)
 }
 
 fn microphones(app: &App, k: &Kit) -> El {

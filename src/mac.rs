@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn CGEventSetFlags(event: Ref, flags: u64);
     fn CGEventGetTimestamp(event: Ref) -> u64;
     fn CGEventKeyboardGetUnicodeString(event: Ref, capacity: c_ulong, length: *mut c_ulong, string: *mut u16);
+    fn CGEventKeyboardSetUnicodeString(event: Ref, length: c_ulong, string: *const u16);
     fn CGEventSourceCreate(state: i32) -> Ref;
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventCreateKeyboardEvent(source: Ref, key: u16, down: bool) -> Ref;
@@ -56,6 +57,9 @@ unsafe extern "C" {
 const KEY_DOWN: u32 = 10;
 const KEY_UP: u32 = 11;
 const FLAGS_CHANGED: u32 = 12;
+const LEFT_MOUSE_DOWN: u32 = 1;
+const RIGHT_MOUSE_DOWN: u32 = 3;
+const OTHER_MOUSE_DOWN: u32 = 25;
 const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const TAP_DISABLED_BY_USER: u32 = 0xFFFF_FFFF;
 const FIELD_AUTOREPEAT: u32 = 8;
@@ -70,6 +74,7 @@ const FUNCTION: u64 = 0x80_0000;
 const COMBINED_SESSION_STATE: i32 = 0;
 const PRIVATE_STATE: i32 = -1;
 const V: u16 = 9;
+const DELETE: u16 = 51;
 const CAPS_LOCK_KEY: u16 = 57;
 
 pub const ESCAPE: u16 = 53;
@@ -157,9 +162,10 @@ pub fn listen() -> bool {
     if !ports.is_empty() {
         return true;
     }
-    // Modifier keys are only observed, so Option and Command keep their normal behavior.
-    // Ordinary keys need a tap that can keep the dictation key from typing.
-    for (events, options) in [((1u64 << KEY_DOWN) | (1 << KEY_UP), 0), (1 << FLAGS_CHANGED, 1)] {
+    // Modifier keys are only observed, so Option and Command keep their normal behavior, and
+    // so are mouse clicks. Ordinary keys need a tap that can keep the dictation key from typing.
+    let observed = (1 << FLAGS_CHANGED) | (1 << LEFT_MOUSE_DOWN) | (1 << RIGHT_MOUSE_DOWN) | (1 << OTHER_MOUSE_DOWN);
+    for (events, options) in [((1u64 << KEY_DOWN) | (1 << KEY_UP), 0), (observed, 1)] {
         // SAFETY: the callback is a plain function and uses no context pointer. The port and
         // source are kept until `unlisten` releases them.
         unsafe {
@@ -198,6 +204,10 @@ unsafe extern "C" fn on_event(_: Ref, kind: u32, event: Ref, _: *mut c_void) -> 
             // SAFETY: the port is alive while it is in `PORTS`.
             unsafe { CGEventTapEnable(*port as Ref, true) };
         }
+        return event;
+    }
+    if matches!(kind, LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN) {
+        keys::clicked();
         return event;
     }
     // SAFETY: macOS passes a valid event for the duration of the callback.
@@ -341,6 +351,41 @@ pub fn send_paste(target: i32) -> bool {
                 CGEventPostToPid(target, event);
                 CFRelease(event);
             }
+        }
+        if !source.is_null() {
+            CFRelease(source);
+        }
+    }
+    true
+}
+
+/// Types into the app `target`: `erase` presses of Delete, then `text`. The keys carry no
+/// modifiers of their own, so they type the same while the dictation key is held. True when
+/// the keys were sent.
+pub fn type_text(target: i32, erase: usize, text: &str) -> bool {
+    // SAFETY: the source and events are created, posted, and released here, and each string
+    // is passed with its length.
+    unsafe {
+        let source = CGEventSourceCreate(PRIVATE_STATE);
+        let press = |key: u16, text: &[u16]| {
+            for down in [true, false] {
+                let event = CGEventCreateKeyboardEvent(source, key, down);
+                if !event.is_null() {
+                    CGEventSetFlags(event, 0);
+                    if !text.is_empty() {
+                        CGEventKeyboardSetUnicodeString(event, text.len() as c_ulong, text.as_ptr());
+                    }
+                    CGEventPostToPid(target, event);
+                    CFRelease(event);
+                }
+            }
+        };
+        for _ in 0..erase {
+            press(DELETE, &[]);
+        }
+        // An event carries up to twenty units of text.
+        for chunk in text.encode_utf16().collect::<Vec<u16>>().chunks(20) {
+            press(0, chunk);
         }
         if !source.is_null() {
             CFRelease(source);

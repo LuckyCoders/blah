@@ -19,6 +19,7 @@ Neither build is signed by Apple or Microsoft. On a Mac, open Blah once, then ch
 
 - Hold your dictation key to record. Release to transcribe and paste.
 - Double-tap to record hands-free. Tap again to finish. Escape cancels.
+- Turn on Live input in General to have the words typed into your app as you speak. Blah corrects them in place as it hears more, and Escape takes them back. If you click, press another key, or switch apps while you speak, Blah leaves the words where they are and puts the whole transcript on the clipboard.
 - Click the menu bar icon to paste the last transcription, open Settings, or quit.
 - Choose how Blah shows it is listening in General. Bars is a small dark pill whose bars jump with your voice, breathe while Blah works, and turn red-orange for a problem. Notch grows the MacBook notch downward, in black, with one word for the current state and colors for it: violet while listening, blue while transcribing, green when pasting, and red-orange for a problem.
 - In General, click your dictation key and press a replacement. Letters, numbers, and standalone modifiers work too.
@@ -39,6 +40,7 @@ Blah works the same way, with these differences:
 - The default key is Right Ctrl. The Windows and Alt keys cannot be the dictation key, because Windows acts on them when they are pressed alone.
 - There is nothing to allow. Blah lives in the notification area, next to the clock.
 - Blah cannot paste into a window that runs as administrator. The transcript stays on the clipboard.
+- With Live input on, the dictation key is Blah's alone, even if it is Ctrl or Shift. Otherwise the typed words would count as shortcuts.
 - The Notch style hangs from the top center of the display. Bars and Drop are drawn without the glass material behind them.
 - The recording sounds are Windows' own: Speech On, Speech Off, Speech Sleep, and Ding.
 - Settings, history, and models are in `%APPDATA%\Blah`.
@@ -112,7 +114,7 @@ cargo build --release
 
 The app is the single file `target\release\blah.exe`. Put it anywhere and open it. It is not signed, so Windows may ask before opening a copy that was downloaded.
 
-A Mac cannot build the Windows app, so GitHub builds and tests it for every pull request and every push to `main`, and keeps the result as `Blah-windows-x64` on the run's page under Actions.
+A Mac cannot build the Windows app, so GitHub builds it and checks that it starts for every pull request and every push to `main`, and keeps the result as `Blah-windows-x64` on the run's page under Actions.
 
 ## License
 

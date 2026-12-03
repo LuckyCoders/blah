@@ -1,5 +1,5 @@
-# Builds and tests Blah on Windows, where it cannot be built from a Mac, and keeps the app
-# as a download on the run's page.
+# Builds Blah on Windows, where it cannot be built from a Mac, checks that it starts, and
+# keeps the app as a download on the run's page. Tests run on the Mac with `cargo test`.
 name: Windows
 
 on:
@@ -14,7 +14,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable
-      - run: cargo test --release
       - run: cargo build --release
       - name: Check that the app starts and keeps running
         run: |

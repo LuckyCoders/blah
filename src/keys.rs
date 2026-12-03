@@ -5,7 +5,7 @@ use crate::app::KeyCapture;
 use crate::platform;
 use crate::prefs::DictationKey;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// What the key listener hears.
 pub enum Key {
@@ -27,6 +27,20 @@ pub enum Key {
 
 /// Set while Escape has something to cancel. Otherwise Escape reaches the app in front.
 pub static ESCAPE_CANCELS: AtomicBool = AtomicBool::new(false);
+
+/// Set while live input is on. Blah then types while the dictation key is held, so a modifier
+/// used as that key must not count as held. Windows keeps the key from other apps for that;
+/// on a Mac the typed keys say for themselves that no modifier is held.
+pub static TYPES_WHILE_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Counts what the person does besides dictating: keys that reach the app in front, and mouse
+/// clicks. Live input stops editing its text once this moves, because the caret may have.
+pub static OTHER_INPUT: AtomicUsize = AtomicUsize::new(0);
+
+/// For the platform, when a mouse button goes down.
+pub fn clicked() {
+    OTHER_INPUT.fetch_add(1, Ordering::Relaxed);
+}
 
 /// One key going down or up, as a platform read it.
 pub struct Stroke {
@@ -158,8 +172,11 @@ impl Tap {
             }
         }
         if code != self.key {
-            if down && self.pressed && !self.passes_through {
-                emit(Key::Chord);
+            if down {
+                OTHER_INPUT.fetch_add(1, Ordering::Relaxed);
+                if self.pressed && !self.passes_through {
+                    emit(Key::Chord);
+                }
             }
             return true;
         }

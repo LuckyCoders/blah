@@ -27,11 +27,14 @@ pub struct Transcript {
     pub text: String,
     /// Samples heard, at 16 kHz.
     pub samples: usize,
+    /// The person is still speaking, and the model may change these words.
+    pub partial: bool,
 }
 
 /// Starts transcribing a recording. Send it audio as it arrives; dropping every sender ends
-/// the recording, and the transcript then arrives on the receiver.
-pub fn transcribe(engine: Arc<Engine>, languages: Vec<String>) -> (Sender<Vec<f32>>, Receiver<Transcript>) {
+/// the recording, and the transcript then arrives on the receiver. With `live`, the words so
+/// far arrive first, as partial transcripts, each time they change.
+pub fn transcribe(engine: Arc<Engine>, languages: Vec<String>, live: bool) -> (Sender<Vec<f32>>, Receiver<Transcript>) {
     let (audio, heard) = channel::<Vec<f32>>();
     let (done, transcript) = channel();
     std::thread::spawn(move || {
@@ -40,25 +43,40 @@ pub fn transcribe(engine: Arc<Engine>, languages: Vec<String>) -> (Sender<Vec<f3
         let options = Options { clock: Some(Box::new(move || started.elapsed().as_secs_f64())), ..Options::default() };
         let mut session = Session::new(&engine.models, &languages, options);
         let mut words = Vec::new();
+        // The words the model has not settled on yet. Each report of them replaces the last.
+        let mut unsure = Vec::new();
         let mut samples = 0;
-        let mut keep = |events: Vec<Event>| {
+        let keep = |events: Vec<Event>, words: &mut Vec<Word>, unsure: &mut Vec<Word>| {
             for event in events {
-                if let Event::Commit(committed) = event {
-                    words.extend(committed);
+                match event {
+                    Event::Commit(committed) => {
+                        words.extend(committed);
+                        unsure.clear();
+                    }
+                    Event::Partial { open, tail } => *unsure = [open, tail].concat(),
+                    _ => {}
                 }
             }
         };
+        let mut said = String::new();
         for block in heard {
             samples += block.len();
-            keep(session.push(&block));
+            keep(session.push(&block), &mut words, &mut unsure);
+            if live {
+                let text = join(words.iter().chain(&unsure));
+                if text != said {
+                    said.clone_from(&text);
+                    let _ = done.send(Transcript { text, samples, partial: true });
+                }
+            }
         }
-        keep(session.finish());
-        let _ = done.send(Transcript { text: join(&words), samples });
+        keep(session.finish(), &mut words, &mut unsure);
+        let _ = done.send(Transcript { text: join(&words), samples, partial: false });
     });
     (audio, transcript)
 }
 
-fn join(words: &[Word]) -> String {
+fn join<'a>(words: impl IntoIterator<Item = &'a Word>) -> String {
     let mut text = String::new();
     for word in words {
         // Khmer syllables and Chinese characters arrive as separate words written without spaces.

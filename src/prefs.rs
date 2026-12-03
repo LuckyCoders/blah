@@ -119,6 +119,9 @@ pub struct Prefs {
     pub stop_sound: Sound,
     pub start_volume: f32,
     pub stop_volume: f32,
+    /// Type the words into the app in front while the person speaks, instead of pasting the
+    /// transcript when they finish.
+    pub live: bool,
 }
 
 impl Default for Prefs {
@@ -138,6 +141,7 @@ impl Default for Prefs {
             stop_sound: Sound::Off,
             start_volume: 0.3,
             stop_volume: 0.3,
+            live: false,
         }
     }
 }

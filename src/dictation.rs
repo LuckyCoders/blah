@@ -3,7 +3,8 @@
 //!
 //! Hold the key to record and release to paste. A quick double tap records hands-free until
 //! the next tap. Each recording is transcribed while the person speaks, and transcripts are
-//! pasted in the order they were spoken.
+//! pasted in the order they were spoken. With live input the words are typed as they are
+//! heard, and corrected when the model changes them.
 
 use crate::app::{App, Permission};
 use crate::clipboard::Clipboard;
@@ -102,7 +103,10 @@ struct Capture {
     stream: AudioInputStream,
     /// Where the microphone's audio goes. Emptied to end the recording.
     audio: Arc<Mutex<Option<Sender<Vec<f32>>>>>,
-    transcript: Receiver<Transcript>,
+    /// Where the words arrive. Taken when the recording is queued to be pasted or typed.
+    transcript: Option<Receiver<Transcript>>,
+    /// The words are typed while the person speaks.
+    live: bool,
     target: Option<i32>,
     cancelled: Arc<AtomicBool>,
     model: String,
@@ -119,7 +123,7 @@ impl Capture {
 enum Output {
     /// The key went down: remember the clipboard.
     Prepare,
-    Job { transcript: Receiver<Transcript>, target: Option<i32>, replacements: Vec<Replacement>, model: String, cancelled: Arc<AtomicBool> },
+    Job { transcript: Receiver<Transcript>, target: Option<i32>, replacements: Vec<Replacement>, model: String, cancelled: Arc<AtomicBool>, live: bool },
     PasteLast(Option<i32>),
 }
 
@@ -129,6 +133,7 @@ pub fn spawn(app: AppHandle<App>, indicator: Indicator, prefs: Prefs) -> Sender<
     let results = events.clone();
     std::thread::spawn(move || paste_loop(jobs, results));
     let sender = events.clone();
+    keys::TYPES_WHILE_HELD.store(prefs.live, Ordering::Relaxed);
     std::thread::spawn(move || {
         let mut dictation = Dictation {
             events: sender,
@@ -274,6 +279,7 @@ impl Dictation {
             }
             Event::Prefs(prefs) => {
                 self.prefs = *prefs;
+                keys::TYPES_WHILE_HELD.store(self.prefs.live, Ordering::Relaxed);
                 keys::set_key(self.prefs.key.code);
                 // A changed setting is also the way to retry a model that failed to load.
                 self.model_error = None;
@@ -406,7 +412,9 @@ impl Dictation {
         let Some(microphone) = wanted.or(devices.first()).cloned() else {
             return self.set_notice("No microphone is available. Connect a microphone and try again.");
         };
-        let (audio, transcript) = engine::transcribe(engine.clone(), self.prefs.languages.clone());
+        // Live input needs an app to type into.
+        let live = self.prefs.live && target.is_some_and(|target| target != std::process::id() as i32);
+        let (audio, transcript) = engine::transcribe(engine.clone(), self.prefs.languages.clone(), live);
         let audio = Arc::new(Mutex::new(Some(audio)));
         let (sink, level) = (audio.clone(), self.indicator.level().clone());
         let config = AudioInputConfig::new(engine::SAMPLE_RATE, 1).device_id(microphone.id).on_samples(move |samples| {
@@ -418,7 +426,7 @@ impl Dictation {
         });
         match AudioInputStream::open(config) {
             Ok(stream) => {
-                self.capture = Some(Capture { stream, audio, transcript, target, cancelled: Arc::new(AtomicBool::new(false)), model: engine.id.clone() });
+                self.capture = Some(Capture { stream, audio, transcript: Some(transcript), live, target, cancelled: Arc::new(AtomicBool::new(false)), model: engine.id.clone() });
                 self.mode = Mode::Held;
                 self.pressed_at = at;
                 self.gesture = Some(Instant::now() + Duration::from_secs_f64(TAP));
@@ -435,7 +443,20 @@ impl Dictation {
             self.visible = true;
             self.stop_sound = Some(self.prefs.stop_sound);
             self.sounds.play(self.prefs.start_sound, self.prefs.start_volume);
+            // A live recording is typed from now on, so it is queued while it still records.
+            if self.capture.as_ref().is_some_and(|capture| capture.live) {
+                self.queue();
+            }
         }
+    }
+
+    /// Hands the recording's words to the thread that pastes, once.
+    fn queue(&mut self) {
+        let Some(capture) = &mut self.capture else { return };
+        let Some(transcript) = capture.transcript.take() else { return };
+        self.waiting.push(capture.cancelled.clone());
+        let (target, cancelled, model, live) = (capture.target, capture.cancelled.clone(), capture.model.clone(), capture.live);
+        let _ = self.output.send(Output::Job { transcript, target, replacements: self.prefs.replacements.clone(), model, cancelled, live });
     }
 
     fn end_gesture(&mut self) -> Option<Sound> {
@@ -446,16 +467,14 @@ impl Dictation {
 
     /// Ends the recording and queues it to be pasted.
     fn finish(&mut self) {
+        self.queue();
         let Some(capture) = self.capture.take() else { return };
         let sound = self.end_gesture();
-        self.waiting.push(capture.cancelled.clone());
-        let (events, output, replacements) = (self.events.clone(), self.output.clone(), self.prefs.replacements.clone());
+        let events = self.events.clone();
         std::thread::spawn(move || {
             std::thread::sleep(TAIL);
             capture.stop();
             let _ = events.send(Event::Stopped(sound));
-            let Capture { transcript, target, cancelled, model, .. } = capture;
-            let _ = output.send(Output::Job { transcript, target, replacements, model, cancelled });
         });
     }
 
@@ -630,26 +649,90 @@ fn paste_loop(jobs: Receiver<Output>, events: Sender<Event>) {
                 std::thread::sleep(Duration::from_millis(100));
                 let _ = clipboard.paste(&entry.text, target, &AtomicBool::new(false));
             }
-            Output::Job { transcript, target, replacements, model, cancelled } => {
-                let (notice, history) = paste(&mut clipboard, &events, transcript, target, &replacements, &model, &cancelled);
+            Output::Job { transcript, target, replacements, model, cancelled, live } => {
+                // A live dictation holds this thread for as long as it records, so the
+                // clipboard of the paste before it is put back first.
+                if let Some(due) = clipboard.restore_at().filter(|_| live) {
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    clipboard.restore();
+                }
+                let (notice, history) = paste(&mut clipboard, &events, transcript, target.filter(|_| live), target, &replacements, &model, &cancelled);
                 let _ = events.send(Event::Finished { notice, history });
             }
         }
     }
 }
 
-/// Returns a problem to show, and the history if this dictation was added to it.
-fn paste(clipboard: &mut Clipboard, events: &Sender<Event>, transcript: Receiver<Transcript>, target: Option<i32>, replacements: &[Replacement], model: &str, cancelled: &AtomicBool) -> (Option<String>, Option<Vec<Entry>>) {
+/// The text typed into an app while the person speaks.
+struct Typed {
+    /// The app typed into. None when the words are not typed, or once Blah lets go of them:
+    /// the app went to the back, or the person clicked or typed, so the caret may have moved.
+    target: Option<i32>,
+    text: String,
+    /// `keys::OTHER_INPUT` when the typing began.
+    input: usize,
+}
+
+impl Typed {
+    /// Makes the typed text `text`: erases back to where the two differ and types the rest.
+    fn set(&mut self, text: &str) {
+        let Some(target) = self.target else { return };
+        let input = keys::OTHER_INPUT.load(Ordering::Relaxed);
+        // With nothing typed there is nothing to erase, so the words start wherever the caret is.
+        if self.text.is_empty() {
+            self.input = input;
+        }
+        // Erasing and typing are only right where the text was typed and the caret still is.
+        let moved = input != self.input || platform::frontmost_app() != Some(target) || !platform::can_paste();
+        let (erase, rest) = change(&self.text, text);
+        if moved || ((erase > 0 || !rest.is_empty()) && !platform::type_text(target, erase, rest)) {
+            self.target = None;
+            return;
+        }
+        self.text = text.to_owned();
+    }
+}
+
+/// How to turn `typed` into `text`: the characters to erase from its end, and what to type.
+fn change<'a>(typed: &str, text: &'a str) -> (usize, &'a str) {
+    let same: usize = typed.chars().zip(text.chars()).take_while(|(typed, wanted)| typed == wanted).map(|(shared, _)| shared.len_utf8()).sum();
+    (typed[same..].chars().count(), &text[same..])
+}
+
+/// Returns a problem to show, and the history if this dictation was added to it. With `live`,
+/// the words are typed into that app as they arrive.
+fn paste(clipboard: &mut Clipboard, events: &Sender<Event>, heard: Receiver<Transcript>, live: Option<i32>, target: Option<i32>, replacements: &[Replacement], model: &str, cancelled: &AtomicBool) -> (Option<String>, Option<Vec<Entry>>) {
     let stopped = || cancelled.load(Ordering::Relaxed);
-    let Ok(transcript) = transcript.recv() else { return (Some("Transcription failed. Try again.".into()), None) };
-    if stopped() {
-        return (None, None);
-    }
-    if transcript.samples < engine::SAMPLE_RATE as usize / 5 {
-        return (Some("Recording was too short. Hold the key a little longer.".into()), None);
-    }
-    if transcript.text.is_empty() {
-        return (Some(NO_SPEECH.into()), None);
+    let mut typed = Typed { target: live, text: String::new(), input: keys::OTHER_INPUT.load(Ordering::Relaxed) };
+    let transcript = loop {
+        // Looked at often, so Escape takes the words back at once instead of when the model is done.
+        match heard.recv_timeout(Duration::from_millis(50)) {
+            Ok(transcript) if !transcript.partial => break transcript,
+            Ok(transcript) if !stopped() => typed.set(&transcript.text),
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {
+                if stopped() {
+                    typed.set("");
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                typed.set("");
+                return (Some("Transcription failed. Try again.".into()), None);
+            }
+        }
+    };
+    // What ends a dictation without a transcript also takes back the words typed so far.
+    let problem = if stopped() {
+        Some(None)
+    } else if transcript.samples < engine::SAMPLE_RATE as usize / 5 {
+        Some(Some("Recording was too short. Hold the key a little longer.".into()))
+    } else if transcript.text.is_empty() {
+        Some(Some(NO_SPEECH.into()))
+    } else {
+        None
+    };
+    if let Some(notice) = problem {
+        typed.set("");
+        return (notice, None);
     }
     let text = replacements::apply(replacements, &transcript.text);
     let _ = events.send(Event::Pasting);
@@ -659,6 +742,31 @@ fn paste(clipboard: &mut Clipboard, events: &Sender<Event>, transcript: Receiver
         Ok(entries) => (Some(entries), None),
         Err(error) => (None, Some(error)),
     };
-    let _ = clipboard.paste(&text, target, cancelled);
+    // Escape may have come while the history was written.
+    if stopped() {
+        typed.set("");
+        return (notice, history);
+    }
+    typed.set(&text);
+    match (live, typed.target) {
+        // Typed to the end.
+        (Some(_), Some(_)) => {}
+        // Blah let go of the typed words part way, so the whole text waits on the clipboard.
+        (Some(_), None) => drop(platform::copy(&text)),
+        (None, _) => drop(clipboard.paste(&text, target, cancelled)),
+    }
     (notice, history)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::change;
+
+    #[test]
+    fn a_correction_erases_only_what_changed() {
+        assert_eq!(change("", "Meet me"), (0, "Meet me"));
+        assert_eq!(change("Meet me at sex", "Meet me at six."), (2, "ix."));
+        assert_eq!(change("Привет мир", "Привет, мир"), (4, ", мир"));
+        assert_eq!(change("Meet me...", "Meet me"), (3, ""));
+    }
 }
