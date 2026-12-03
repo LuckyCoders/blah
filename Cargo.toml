@@ -12,7 +12,7 @@ tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "5144cc9dc6251fc6
 flate2 = "1"
 libc = "0.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "objc2-core-foundation", "NSEvent", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSScreen", "NSSound", "NSStatusBar", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "objc2-core-foundation", "NSApplication", "NSEvent", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSSound", "NSStatusBar", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSString", "NSValue"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }

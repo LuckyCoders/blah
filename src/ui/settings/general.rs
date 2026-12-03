@@ -4,9 +4,10 @@
 use super::{CHECK_CIRCLE, PLAY, RESET, caption, cell, form, line, problem, section, select};
 use crate::app::{App, Permission};
 use crate::models;
-use crate::prefs::{DictationKey, IndicatorStyle, Sound};
+use crate::prefs::{BARS_HEIGHT_RANGE, BARS_WIDTH_RANGE, DictationKey, DropColor, IndicatorStyle, Sound};
 use crate::ui::{Page, go};
-use rune::{El, col, el, icon, row, text};
+use rune::color::srgb_decode;
+use rune::{Color, El, Shape, ShapeGradient, canvas, col, el, icon, row, text};
 use rune_kit::{Button, Checkbox, IconButton, Kit, SegmentedControl, Slider, Switch, glyphs};
 
 const LOGIN_ITEMS: &str = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
@@ -163,7 +164,7 @@ fn sounds(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 
 fn indicator(app: &App, k: &Kit) -> El {
     let prefs = &app.core.prefs;
-    let floating = prefs.indicator == IndicatorStyle::Bars;
+    let floating = prefs.indicator != IndicatorStyle::Notch;
     let names = IndicatorStyle::ALL.map(|(_, name)| name);
     let current = IndicatorStyle::ALL.iter().position(|(style, _)| *style == prefs.indicator);
     let style = SegmentedControl::new(&names, current).label("Style").on_pick(|app: &mut App, index, _| {
@@ -183,7 +184,61 @@ fn indicator(app: &App, k: &Kit) -> El {
         let footer = "Appears on the display containing your pointer. Displays without a notch show it at the top center.";
         (line(k, "Grows out of the notch, with a word for what Blah is doing.", preview), footer)
     };
-    section(k, "Recording indicator", [line(k, "Style", style.build(k)), detail], footer)
+    let mut rows = vec![line(k, "Style", style.build(k))];
+    match prefs.indicator {
+        IndicatorStyle::Bars => {
+            rows.push(size_slider(k, "bars-width", "Width", prefs.bars_width, BARS_WIDTH_RANGE, 2.0, |prefs, v| prefs.bars_width = v));
+            rows.push(size_slider(k, "bars-height", "Height", prefs.bars_height, BARS_HEIGHT_RANGE, 1.0, |prefs, v| prefs.bars_height = v));
+        }
+        IndicatorStyle::Drop => rows.push(line(k, "Color", color_picker(k, prefs.drop_color))),
+        IndicatorStyle::Notch => {}
+    }
+    rows.push(detail);
+    section(k, "Recording indicator", rows, footer)
+}
+
+fn size_slider(
+    k: &Kit,
+    key: &'static str,
+    title: &'static str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    write: fn(&mut crate::prefs::Prefs, f32),
+) -> El {
+    let label = format!("{:.0} px", value);
+    let slider = Slider::new(key, value).range(range).step(step).label(title).hide_label().value_text(label.clone()).on_change(move |app: &mut App, value, _| {
+        app.core.change(|prefs| write(prefs, value));
+        app.core.preview_indicator();
+    });
+    let readout = row().w(44.0).justify_end().child(text(label).font(k.ty.ui).color(k.c.text_muted));
+    line(k, title, row().gap(8.0).center_y().child(slider.build(k)).child(readout))
+}
+
+/// Three circular dye swatches for the Drop style.
+fn color_picker(k: &Kit, selected: DropColor) -> El {
+    let swatch = |color: DropColor, name: &'static str| {
+        let on = color == selected;
+        let (a, b) = match color {
+            DropColor::Sky => ([0.22, 0.52, 0.98], [0.82, 0.93, 1.00]),
+            DropColor::Sunset => ([1.00, 0.50, 0.14], [0.68, 0.58, 0.94]),
+            DropColor::Emerald => ([0.06, 0.44, 0.40], [0.34, 0.94, 0.58]),
+        };
+        let to_color = |[r, g, b]: [f32; 3]| Color { r: srgb_decode(r), g: srgb_decode(g), b: srgb_decode(b), a: 1.0 };
+        let grad = ShapeGradient::linear([0.0, 0.0], [18.0, 18.0], [(0.0, to_color(a)), (1.0, to_color(b))]);
+        let shape = Shape::new().rounded_rect_gradient([0.0, 0.0, 18.0, 18.0], 9.0, grad);
+        let dot = el().size(18.0, 18.0).radius(9.0).clip_rounded(9.0).border(1.0, Color::WHITE.alpha(0.25)).child(canvas(shape).size(18.0, 18.0));
+        let ring = if on { k.c.bg_accent } else { Color::TRANSPARENT };
+        let target = el().size(24.0, 24.0).radius(12.0).border(1.5, ring).center().child(dot);
+        let target = target.key(name).role("radio").label(name).help(name).checked(on).focusable(true);
+        k.focus_ring(target, 2.0, 0.0).radius(12.0).on_press(move |app: &mut App| {
+            if app.core.prefs.drop_color != color {
+                app.core.change(|prefs| prefs.drop_color = color);
+            }
+            app.core.preview_indicator();
+        })
+    };
+    row().gap(8.0).center_y().role("radiogroup").label("Color").children(DropColor::ALL.into_iter().map(|(color, name)| swatch(color, name)))
 }
 
 /// Nine places on a display, laid out as they are on it.

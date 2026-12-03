@@ -35,6 +35,7 @@ pub struct Microphone {
 #[serde(rename_all = "lowercase")]
 pub enum IndicatorStyle {
     Notch,
+    Drop,
     /// Also what a style this version no longer has turns into, so the rest of the settings
     /// file still loads.
     #[serde(other)]
@@ -42,7 +43,20 @@ pub enum IndicatorStyle {
 }
 
 impl IndicatorStyle {
-    pub const ALL: [(IndicatorStyle, &str); 2] = [(IndicatorStyle::Bars, "Bars"), (IndicatorStyle::Notch, "Notch")];
+    pub const ALL: [(IndicatorStyle, &str); 3] = [(IndicatorStyle::Bars, "Bars"), (IndicatorStyle::Notch, "Notch"), (IndicatorStyle::Drop, "Drop")];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DropColor {
+    Sunset,
+    Emerald,
+    #[serde(other)]
+    Sky,
+}
+
+impl DropColor {
+    pub const ALL: [(DropColor, &str); 3] = [(DropColor::Sky, "Sky"), (DropColor::Sunset, "Sunset"), (DropColor::Emerald, "Emerald")];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +82,11 @@ impl Sound {
     }
 }
 
+pub const BARS_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 72.0..=220.0;
+pub const BARS_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 22.0..=52.0;
+pub const DEFAULT_BARS_WIDTH: f32 = 116.0;
+pub const DEFAULT_BARS_HEIGHT: f32 = 34.0;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -81,6 +100,9 @@ pub struct Prefs {
     pub languages: Vec<String>,
     pub replacements: Vec<Replacement>,
     pub indicator: IndicatorStyle,
+    pub drop_color: DropColor,
+    pub bars_width: f32,
+    pub bars_height: f32,
     /// Where the bars float on the display: 0 is top left, 4 the center, 8 bottom right.
     #[serde(alias = "orb_position")]
     pub position: u8,
@@ -99,6 +121,9 @@ impl Default for Prefs {
             languages: vec!["en".into()],
             replacements: Vec::new(),
             indicator: IndicatorStyle::Bars,
+            drop_color: DropColor::Sky,
+            bars_width: DEFAULT_BARS_WIDTH,
+            bars_height: DEFAULT_BARS_HEIGHT,
             position: 7,
             start_sound: Sound::Off,
             stop_sound: Sound::Off,
@@ -126,6 +151,8 @@ impl Prefs {
         prefs.position = prefs.position.min(8);
         prefs.start_volume = prefs.start_volume.clamp(0.0, 1.0);
         prefs.stop_volume = prefs.stop_volume.clamp(0.0, 1.0);
+        prefs.bars_width = prefs.bars_width.clamp(*BARS_WIDTH_RANGE.start(), *BARS_WIDTH_RANGE.end());
+        prefs.bars_height = prefs.bars_height.clamp(*BARS_HEIGHT_RANGE.start(), *BARS_HEIGHT_RANGE.end());
         prefs
     }
 

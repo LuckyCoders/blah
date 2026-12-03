@@ -27,6 +27,10 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
         core.installed.push("ar");
         core.save_error = Some("Could not save settings. Permission denied (os error 13)".into());
     }),
+    ("general-drop", |app| {
+        ready(app, Page::General);
+        app.core.prefs.indicator = IndicatorStyle::Drop;
+    }),
     ("models", |app| ready(app, Page::Models)),
     ("models-download", |app| {
         ready(app, Page::Models);

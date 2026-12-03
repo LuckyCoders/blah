@@ -1,14 +1,17 @@
 //! The recording indicator, floating over other apps: a small pill of bars that jump with
 //! the voice, or a shape grown out of the notch.
 
+mod bars;
+mod drop;
+
 use crate::app::App;
-use crate::prefs::IndicatorStyle;
+use crate::prefs::{DEFAULT_BARS_HEIGHT, DEFAULT_BARS_WIDTH, DropColor, IndicatorStyle};
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSEvent, NSScreen};
+use objc2_app_kit::{NSApplication, NSEvent, NSScreen};
 use rune::color::srgb_decode;
 use rune::{
     AppSpec, Color, Cx, El, Live, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Path, Shape, Spring,
-    SystemMaterial, TextStyle, Tx, WindowSpec, canvas, canvas_with, col, el, row, text,
+    TextStyle, Tx, WindowSpec, canvas, canvas_with, col, el, row, text,
 };
 use std::cell::Cell;
 
@@ -29,6 +32,8 @@ pub enum Phase {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
     pub style: IndicatorStyle,
+    pub drop_color: DropColor,
+    pub bars_size: (f32, f32),
     /// Orb position: 0 is top left, 4 the center, 8 bottom right.
     pub position: u8,
     pub phase: Phase,
@@ -80,7 +85,7 @@ impl Indicator {
 
 /// The bars' window. It is larger than the pill so a notice fits without moving the window:
 /// the pill sits in the corner or on the edge that `Look::position` names.
-const WINDOW: (f32, f32) = (NOTICE_WIDTH, 48.0 + 6.0 + 6.0 * NOTICE_LINE + 20.0);
+const WINDOW: (f32, f32) = (NOTICE_WIDTH, 76.0 + 6.0 + 6.0 * NOTICE_LINE + 20.0);
 const NOTICE_WIDTH: f32 = 280.0;
 const NOTICE_LINE: f32 = 16.0;
 /// How far the notch shape curves outward where it meets the top of the display.
@@ -90,7 +95,7 @@ const NO_SPEECH: &str = "No speech was detected.";
 const FLOATING: isize = 3;
 const ABOVE_MENU_BAR: isize = 26;
 /// Seconds between steps of the animation.
-const FRAME: f64 = 1.0 / 30.0;
+const FRAME: f64 = 1.0 / 60.0;
 
 /// The overlay's state. It changes on the UI thread only.
 struct Hud {
@@ -111,13 +116,42 @@ struct Hud {
     fade: f32,
     /// Reduce Motion is on. Rune tells only the view, which notes it here for `poll`.
     still: Cell<bool>,
+    /// Continuous fluid drift time for the Drop indicator.
+    flow: f32,
+    /// Integrated rotational stir angle for the Drop indicator; speaking stirs it faster.
+    stir: f32,
+    /// Rotational fluid velocity for the Drop, giving speech stirring smooth liquid inertia.
+    stir_vel: f32,
+    /// Smoothed voice energy for the Drop's turbulence, with fast attack and liquid decay.
+    turbulence: f32,
+    /// Rolling radial voice energy trail for the Liquid Glass Bars indicator (index 0 = center).
+    wave: [f32; 24],
+    /// Current interpolated Drop fluid palette, easing smoothly between phases.
+    drop_colors: drop::FluidPalette,
 }
 
 impl Hud {
     fn new() -> Hud {
         // A notched display, for snapshots. A real one replaces it when the indicator shows.
         let screen = Screen { frame: [0.0, 0.0, 1512.0, 982.0], visible: [0.0, 32.0, 1512.0, 950.0], notch: (185.0, 32.0) };
-        Hud { look: None, level: Live::new(0.0), screen, clock: 0.0, age: 0.0, voice: 0.0, processing: 0.0, from: LISTENING, fade: 1.0, still: Cell::new(false) }
+        Hud {
+            look: None,
+            level: Live::new(0.0),
+            screen,
+            clock: 0.0,
+            age: 0.0,
+            voice: 0.0,
+            processing: 0.0,
+            from: LISTENING,
+            fade: 1.0,
+            still: Cell::new(false),
+            flow: 0.0,
+            stir: 0.0,
+            stir_vel: 0.0,
+            turbulence: 0.0,
+            wave: [0.0; 24],
+            drop_colors: drop::DROP_SKY,
+        }
     }
 
     fn show(&mut self, look: Look, overlay: &OverlayHandle<Hud>, tx: &mut Tx) {
@@ -127,8 +161,10 @@ impl Hud {
         match &shown {
             None => {
                 let Some(screen) = screen_under_pointer() else { return };
-                (self.screen, self.clock, self.age, self.voice) = (screen, tx.clock(), 0.0, 0.0);
+                (self.screen, self.clock, self.age, self.voice, self.turbulence, self.stir_vel) = (screen, tx.clock(), 0.0, 0.0, 0.0, 0.0);
+                self.wave = [0.0; 24];
                 (self.processing, self.fade) = (processing(look.phase), 1.0);
+                self.drop_colors = drop::fluid_palette(&look);
             }
             Some(shown) if palette(shown.phase) != palette(look.phase) => (self.from, self.fade) = (self.colors(shown.phase), 0.0),
             Some(_) => {}
@@ -139,6 +175,7 @@ impl Hud {
             overlay.set_placement(Some(OverlayPlacement::Rect { x, y, width, height }));
         }
         if shown.is_none() {
+            join_every_desktop(overlay);
             overlay.show();
         }
         self.look = Some(look);
@@ -160,6 +197,19 @@ impl Hud {
     }
 }
 
+/// Makes the indicator's panel appear on every desktop again. Rune sets this when it makes
+/// the panel, but the setting has been seen to be gone later, cause unknown, which leaves the
+/// indicator on the one desktop it last showed on. Rune repairs the panel's desktops before
+/// each show only while the setting is still there, so it is set again first.
+fn join_every_desktop(overlay: &OverlayHandle<Hud>) {
+    use objc2_app_kit::NSWindowCollectionBehavior as Behavior;
+    let (Some(mtm), Some(number)) = (MainThreadMarker::new(), overlay.window_number()) else { return };
+    if let Some(panel) = NSApplication::sharedApplication(mtm).windowWithWindowNumber(number as isize) {
+        // The same set Rune gives its overlays.
+        panel.setCollectionBehavior(Behavior::CanJoinAllSpaces | Behavior::Stationary | Behavior::IgnoresCycle | Behavior::FullScreenAuxiliary | Behavior::CanJoinAllApplications);
+    }
+}
+
 /// A display, in points from the top left of the primary display.
 #[derive(Clone, Copy)]
 struct Screen {
@@ -175,7 +225,7 @@ impl Screen {
     /// inside the visible frame, and the notch's at the top center, over the menu bar.
     fn place(&self, look: &Look) -> (isize, [f32; 4]) {
         match look.style {
-            IndicatorStyle::Bars => {
+            IndicatorStyle::Bars | IndicatorStyle::Drop => {
                 let [x, y, width, height] = self.visible;
                 let (column, row) = (f32::from(look.position % 3), f32::from(look.position / 3));
                 let (free_x, free_y) = ((width - 32.0 - WINDOW.0).max(0.0), (height - 32.0 - WINDOW.1).max(0.0));
@@ -281,6 +331,40 @@ fn poll(hud: &mut Hud, clock: f64, tx: &mut Tx) -> bool {
     hud.voice += (level - hud.voice) * (1.0 - (-step / 0.05).exp());
     hud.processing += (processing(look.phase) - hud.processing).clamp(-step / 0.3, step / 0.3);
     hud.fade = (hud.fade + step / 0.35).min(1.0);
+    // Voice energy with quick attack and velvety fluid decay so stirring lingers naturally.
+    let target_turb = if matches!(look.phase, Phase::Listening | Phase::HandsFree | Phase::Preview) {
+        (hud.voice * 2.8).clamp(0.0, 1.0).powf(0.75)
+    } else {
+        0.0
+    };
+    let tau = if target_turb > hud.turbulence { 0.07 } else { 0.34 };
+    hud.turbulence += (target_turb - hud.turbulence) * (1.0 - (-step / tau).exp());
+    // Viscous liquid inertia: speaking pushes rotational velocity up, then fluid drag eases it down.
+    let target_vel = 0.18 + hud.turbulence * 2.8 + hud.processing * 1.1;
+    let vel_tau = if target_vel > hud.stir_vel { 0.10 } else { 0.55 };
+    hud.stir_vel += (target_vel - hud.stir_vel) * (1.0 - (-step / vel_tau).exp());
+    hud.flow += step * (0.24 + hud.turbulence * 1.05 + hud.processing * 0.65);
+    hud.stir += step * hud.stir_vel;
+    // Propagate voice energy outward along the 21 bars so syllables ripple gracefully from center.
+    let bar_energy = if matches!(look.phase, Phase::Listening | Phase::HandsFree | Phase::Preview) {
+        (hud.voice * 3.8).clamp(0.0, 1.0).powf(0.62)
+    } else {
+        0.0
+    };
+    let wave_follow = 1.0 - (-step / 0.032).exp();
+    hud.wave[0] += (bar_energy - hud.wave[0]) * (1.0 - (-step / 0.025).exp());
+    for slot in 1..hud.wave.len() {
+        let prev = hud.wave[slot - 1];
+        hud.wave[slot] += (prev - hud.wave[slot]) * wave_follow;
+    }
+    // Smoothly blend the Drop's 5 fluid colors toward the active palette.
+    let target_colors = drop::fluid_palette(look);
+    let blend = 1.0 - (-step / 0.16).exp();
+    for (current, target) in hud.drop_colors.iter_mut().zip(target_colors) {
+        for (c, t) in current.iter_mut().zip(target) {
+            *c += (t - *c) * blend;
+        }
+    }
     // Reduce Motion shows one still pose for each phase, so there is nothing new to draw.
     !hud.still.get()
 }
@@ -290,43 +374,16 @@ fn view(hud: &Hud, cx: &mut Cx<Hud>) -> El {
     hud.still.set(cx.is_reduced_motion());
     // One visual for each style. A new style is a function here and a window in `Screen::place`.
     let visual = match look.style {
-        IndicatorStyle::Bars => bars(hud, look),
+        IndicatorStyle::Bars => placed(look, bars::bars(hud, look, cx.system_dark())),
+        IndicatorStyle::Drop => placed(look, drop::drop(hud, look)),
         IndicatorStyle::Notch => notch(hud, look),
     };
     visual.label(look.notice.clone().unwrap_or_else(|| word(look).to_owned()))
 }
 
-/// A small dark pill of bars that stay where they are and grow from the middle line with the
-/// voice, tallest near the center. Each bar has its own rhythm, so they jump apart instead of
-/// as one block. They breathe out from the center while Blah works and turn red-orange for a
-/// problem, whose text shows on a card under the pill. The pill sits in the corner or on the
-/// edge of its window that `Look::position` names.
-fn bars(hud: &Hud, look: &Look) -> El {
-    const BARS: usize = 15;
-    const SIZE: (f32, f32) = (92.0, 26.0);
-    const THICK: f32 = 2.5;
-    const INSET: f32 = 11.0;
-    let speaking = matches!(look.phase, Phase::Listening | Phase::HandsFree | Phase::Preview);
-    // Quiet speech already moves the bars most of the way. Loud speech fills the height.
-    let voice = if speaking { (hud.voice * 4.0).clamp(0.0, 1.0).powf(0.6) } else { 0.0 };
-    let (time, working) = (hud.age, hud.processing);
-    let color = if look.phase == Phase::Notice { Color { r: srgb_decode(1.0), g: srgb_decode(0.42), b: srgb_decode(0.28), a: 1.0 } } else { Color::WHITE.alpha(0.92) };
-    let pitch = (SIZE.0 - 2.0 * INSET - THICK) / (BARS - 1) as f32;
-    let mut shape = Shape::new();
-    for index in 0..BARS {
-        let i = index as f32;
-        // -1 at the left end, 1 at the right.
-        let across = i / (BARS - 1) as f32 * 2.0 - 1.0;
-        let middle = 0.3 + 0.7 * (-(across / 0.5).powi(2)).exp();
-        // Two rhythms multiplied, different for each bar, give a jump that does not repeat soon.
-        let own = 0.5 + 0.5 * (time * (9.0 + (i * 1.7).sin() * 3.0) + i * 2.4).sin() * (time * (5.0 + (i * 0.9).cos() * 2.0) + i * 1.3).cos();
-        let spoken = voice * middle * (0.35 + 0.65 * own) * (1.0 - working);
-        let breath = working * 0.35 * (0.5 + 0.5 * (time * 4.0 - across.abs() * 4.0).sin());
-        let tall = THICK + (SIZE.1 - 8.0 - THICK) * (spoken + breath).clamp(0.0, 1.0);
-        shape = shape.rounded_rect([INSET + i * pitch, (SIZE.1 - tall) / 2.0, THICK, tall], THICK / 2.0, color);
-    }
-    let pill = el().size(SIZE.0, SIZE.1).radius(SIZE.1 / 2.0).fill(Color::BLACK.alpha(0.6)).system_material(SystemMaterial::Glass).border(1.0, Color::WHITE.alpha(0.14));
-    let capsule = el().padding(8.0).child(pill.shadow(2.0, 8.0, Color::BLACK.alpha(0.3)).child(canvas(shape).size(SIZE.0, SIZE.1)));
+/// Puts a visual, and a problem's text on a card under it, in the corner or on the edge of
+/// the window that `Look::position` names.
+fn placed(look: &Look, capsule: El) -> El {
     let (column, row_index) = (look.position % 3, look.position / 3);
     let card = problem(look, 6).map(|words| el().w(NOTICE_WIDTH).padding(10.0).radius(10.0).fill(Color::BLACK.alpha(0.8)).child(words.w_full()));
     let stack = col().gap(6.0).child(capsule).children(card);
@@ -427,10 +484,22 @@ fn backdrop(hud: &Hud, cx: &mut Cx<Hud>) -> El {
 }
 
 fn sample(hud: &mut Hud, style: IndicatorStyle, phase: Phase, notice: Option<&str>) {
-    hud.look = Some(Look { style, position: 7, phase, notice: notice.map(str::to_owned) });
+    sample_drop(hud, style, DropColor::Sky, phase, notice);
+}
+
+fn sample_drop(hud: &mut Hud, style: IndicatorStyle, drop_color: DropColor, phase: Phase, notice: Option<&str>) {
+    sample_sized(hud, style, drop_color, (DEFAULT_BARS_WIDTH, DEFAULT_BARS_HEIGHT), phase, notice);
+}
+
+fn sample_sized(hud: &mut Hud, style: IndicatorStyle, drop_color: DropColor, bars_size: (f32, f32), phase: Phase, notice: Option<&str>) {
+    let look = Look { style, drop_color, bars_size, position: 7, phase, notice: notice.map(str::to_owned) };
+    hud.drop_colors = drop::fluid_palette(&look);
+    hud.look = Some(look);
     hud.processing = processing(phase);
     hud.level.set(0.25);
     hud.voice = 0.5;
+    hud.turbulence = if matches!(phase, Phase::Listening | Phase::HandsFree | Phase::Preview) { 0.55 } else { 0.0 };
+    hud.wave = if matches!(phase, Phase::Listening | Phase::HandsFree | Phase::Preview) { [0.78; 24] } else { [0.0; 24] };
 }
 
 const PROBLEM: Option<&str> = Some("Could not paste the transcript. Allow Accessibility for Blah in System Settings.");
@@ -444,7 +513,13 @@ const SCENES: &[(&str, fn(&mut Hud))] = &[
     ("notch-nothing-detected", |hud| sample(hud, IndicatorStyle::Notch, Phase::Notice, Some(NO_SPEECH))),
     ("notch-problem", |hud| sample(hud, IndicatorStyle::Notch, Phase::Notice, PROBLEM)),
     ("notch-preview", |hud| sample(hud, IndicatorStyle::Notch, Phase::Preview, None)),
+    ("drop-sky", |hud| sample_drop(hud, IndicatorStyle::Drop, DropColor::Sky, Phase::Listening, None)),
+    ("drop-sunset", |hud| sample_drop(hud, IndicatorStyle::Drop, DropColor::Sunset, Phase::Listening, None)),
+    ("drop-emerald", |hud| sample_drop(hud, IndicatorStyle::Drop, DropColor::Emerald, Phase::Listening, None)),
+    ("drop-problem", |hud| sample_drop(hud, IndicatorStyle::Drop, DropColor::Sky, Phase::Notice, PROBLEM)),
     ("bars-listening", |hud| sample(hud, IndicatorStyle::Bars, Phase::Listening, None)),
+    ("bars-compact", |hud| sample_sized(hud, IndicatorStyle::Bars, DropColor::Sky, (78.0, 24.0), Phase::Listening, None)),
+    ("bars-wide", |hud| sample_sized(hud, IndicatorStyle::Bars, DropColor::Sky, (196.0, 46.0), Phase::Listening, None)),
     ("bars-transcribing", |hud| sample(hud, IndicatorStyle::Bars, Phase::Transcribing, None)),
     ("bars-pasting", |hud| sample(hud, IndicatorStyle::Bars, Phase::Pasting, None)),
     ("bars-nothing-detected", |hud| sample(hud, IndicatorStyle::Bars, Phase::Notice, Some(NO_SPEECH))),
