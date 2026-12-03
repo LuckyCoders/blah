@@ -1,6 +1,6 @@
 [package]
 name = "blah"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2024"
 publish = false
 description = "A small local dictation app: hold a key, speak, paste the transcript."
