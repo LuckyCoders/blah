@@ -596,6 +596,7 @@ impl Dictation {
         };
         let look = phase.map(|phase| Look {
             style: self.prefs.indicator,
+            animation: self.prefs.indicator_animation,
             drop_color: self.prefs.drop_color,
             bars_size: (self.prefs.bars_width, self.prefs.bars_height),
             position: self.prefs.position,

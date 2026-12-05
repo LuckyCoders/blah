@@ -396,7 +396,7 @@ fn turn_down(wave: &mut [u8], volume: f32) {
 
 /// The display under the pointer, in points from its own top left. Windows gives each display
 /// its own scale, so Rune is told which display the rectangles belong to.
-pub fn screen_under_pointer() -> Option<Screen> {
+pub fn active_screen() -> Option<Screen> {
     // SAFETY: each call writes only the struct passed to it, whose size is set first.
     unsafe {
         let mut pointer = POINT { x: 0, y: 0 };

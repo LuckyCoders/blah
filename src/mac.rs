@@ -1,5 +1,5 @@
 //! The macOS pieces Rune does not cover: the system-wide key tap, pasting into another app,
-//! privacy permissions, system sounds, and the display under the pointer.
+//! privacy permissions, system sounds, and the active display and Space for the indicator.
 
 use crate::app::Permission;
 use crate::dictation::Permissions;
@@ -11,12 +11,33 @@ use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSEvent, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSScreen, NSSound, NSStatusBar, NSWorkspace};
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString};
-use rune::{MicPermission, Recorder};
+use rune::{DisplayTarget, MicPermission, NativeDisplayId, Recorder};
 use std::ffi::{c_ulong, c_void};
 use std::sync::Mutex;
 
 type Ref = *const c_void;
 type TapCallback = unsafe extern "C" fn(proxy: Ref, kind: u32, event: Ref, info: *mut c_void) -> Ref;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CgPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CgSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CgRect {
+    origin: CgPoint,
+    size: CgSize,
+}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -34,6 +55,8 @@ unsafe extern "C" {
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventCreateKeyboardEvent(source: Ref, key: u16, down: bool) -> Ref;
     fn CGEventPostToPid(pid: i32, event: Ref);
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> Ref;
+    fn CGRectMakeWithDictionaryRepresentation(dict: Ref, rect: *mut CgRect) -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -44,6 +67,10 @@ unsafe extern "C" {
     fn CFRunLoopGetMain() -> Ref;
     fn CFRunLoopAddSource(run_loop: Ref, source: Ref, mode: Ref);
     fn CFRunLoopRemoveSource(run_loop: Ref, source: Ref, mode: Ref);
+    fn CFArrayGetCount(array: Ref) -> isize;
+    fn CFArrayGetValueAtIndex(array: Ref, idx: isize) -> Ref;
+    fn CFDictionaryGetValue(dict: Ref, key: Ref) -> Ref;
+    fn CFNumberGetValue(number: Ref, kind: isize, value_ptr: *mut c_void) -> bool;
     fn CFRelease(object: Ref);
 }
 
@@ -52,6 +79,9 @@ unsafe extern "C" {
     static kAXTrustedCheckOptionPrompt: Ref;
     fn AXIsProcessTrusted() -> u8;
     fn AXIsProcessTrustedWithOptions(options: Ref) -> u8;
+    fn AXUIElementCreateApplication(pid: i32) -> Ref;
+    fn AXUIElementCopyAttributeValue(element: Ref, attribute: Ref, value: *mut Ref) -> i32;
+    fn AXValueGetValue(value: Ref, kind: u32, out: *mut c_void) -> bool;
 }
 
 const KEY_DOWN: u32 = 10;
@@ -421,20 +451,63 @@ impl Sounds {
 
 // The indicator's display
 
-/// The display under the pointer, in points from the top left of the primary display. Rune
-/// can place an overlay there but does not say which display it chose, where its menu bar and
-/// Dock are, or whether it has a notch, so this asks AppKit. It answers on the main thread only.
-pub fn screen_under_pointer() -> Option<Screen> {
+const AX_SUCCESS: i32 = 0;
+const AX_NO_VALUE: i32 = -25212;
+const AX_VALUE_CGPOINT: u32 = 1;
+const AX_VALUE_CGSIZE: u32 = 2;
+const CF_NUMBER_SINT32: isize = 3;
+const CF_NUMBER_DOUBLE: isize = 13;
+const WINDOW_LIST_ON_SCREEN_ONLY: u32 = 1 << 0;
+const WINDOW_LIST_EXCLUDE_DESKTOP: u32 = 1 << 4;
+
+/// Releases a CoreFoundation / Accessibility object when dropped.
+struct OwnedCf(Ref);
+
+impl OwnedCf {
+    fn new(ptr: Ref) -> Option<Self> {
+        (!ptr.is_null()).then_some(Self(ptr))
+    }
+}
+
+impl Drop for OwnedCf {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a non-null owned CF object created or copied by CoreFoundation/AX/CG.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+/// The active display where dictation is happening: prefers the screen holding the frontmost
+/// app's focused on-screen window (including Blah's own window during Preview), then falls back
+/// to the screen under the pointer and finally `mainScreen`. Coordinates are local to that
+/// display so Rune creates and paces the panel directly on it. Answers on the main thread only.
+pub fn active_screen() -> Option<Screen> {
     let mtm = MainThreadMarker::new()?;
-    let screens = NSScreen::screens(mtm);
-    // AppKit measures up from the bottom left of the primary display, Rune down from its top left.
-    let primary = screens.iter().next()?.frame().size.height;
-    let pointer = NSEvent::mouseLocation();
-    let holds_pointer = |screen: &NSScreen| {
-        let frame = screen.frame();
-        (frame.origin.x..frame.origin.x + frame.size.width).contains(&pointer.x) && (frame.origin.y..frame.origin.y + frame.size.height).contains(&pointer.y)
-    };
-    let screen = screens.iter().find(|screen| holds_pointer(screen)).or_else(|| NSScreen::mainScreen(mtm))?;
+    let screens: Vec<Retained<NSScreen>> = NSScreen::screens(mtm).iter().collect();
+    // AppKit measures up from the bottom left of the primary display, CG/Rune down from its top left.
+    let primary = screens.first()?.frame().size.height;
+    let cg_frames: Vec<[f64; 4]> = screens
+        .iter()
+        .map(|screen| {
+            let frame = screen.frame();
+            [frame.origin.x, primary - frame.origin.y - frame.size.height, frame.size.width, frame.size.height]
+        })
+        .collect();
+    let appkit_frames: Vec<[f64; 4]> = screens
+        .iter()
+        .map(|screen| {
+            let frame = screen.frame();
+            [frame.origin.x, frame.origin.y, frame.size.width, frame.size.height]
+        })
+        .collect();
+
+    let screen = screen_for_focused_app(mtm, &screens, &cg_frames)
+        .or_else(|| {
+            let pointer = NSEvent::mouseLocation();
+            screen_index_for_point(&appkit_frames, (pointer.x, pointer.y)).map(|index| screens[index].clone())
+        })
+        .or_else(|| NSScreen::mainScreen(mtm))
+        .or_else(|| screens.first().cloned())?;
+
     let (frame, visible) = (screen.frame(), screen.visibleFrame());
     let (top, left, right) = (screen.safeAreaInsets().top, screen.auxiliaryTopLeftArea().size.width, screen.auxiliaryTopRightArea().size.width);
     let notch = if top > 0.0 && left > 0.0 && right > 0.0 {
@@ -443,24 +516,269 @@ pub fn screen_under_pointer() -> Option<Screen> {
         let menu_bar = frame.origin.y + frame.size.height - visible.origin.y - visible.size.height;
         (180.0, menu_bar.max(24.0))
     };
-    let from_top = |x: f64, y: f64, width: f64, height: f64| [x as f32, (primary - y - height) as f32, width as f32, height as f32];
-    Some(Screen {
-        display: None,
-        frame: from_top(frame.origin.x, frame.origin.y, frame.size.width, frame.size.height),
-        visible: from_top(visible.origin.x, visible.origin.y, visible.size.width, visible.size.height),
-        notch: (notch.0 as f32, notch.1 as f32),
-    })
+    let display_id = screen_id(&screen);
+    let (display, frame_rect, visible_rect) = if display_id != 0 {
+        let local_visible = [
+            (visible.origin.x - frame.origin.x) as f32,
+            (frame.origin.y + frame.size.height - visible.origin.y - visible.size.height) as f32,
+            visible.size.width as f32,
+            visible.size.height as f32,
+        ];
+        (Some(DisplayTarget::Native(NativeDisplayId::MacOS(display_id))), [0.0, 0.0, frame.size.width as f32, frame.size.height as f32], local_visible)
+    } else {
+        let from_top = |x: f64, y: f64, width: f64, height: f64| [x as f32, (primary - y - height) as f32, width as f32, height as f32];
+        (None, from_top(frame.origin.x, frame.origin.y, frame.size.width, frame.size.height), from_top(visible.origin.x, visible.origin.y, visible.size.width, visible.size.height))
+    };
+    Some(Screen { display, frame: frame_rect, visible: visible_rect, notch: (notch.0 as f32, notch.1 as f32) })
 }
 
-/// Makes the indicator's panel, by its window number, appear on every desktop again. Rune sets
-/// this when it makes the panel, but the setting has been seen to be gone later, cause unknown,
-/// which leaves the indicator on the one desktop it last showed on. Rune repairs the panel's
-/// desktops before each show only while the setting is still there, so it is set again first.
-pub fn join_every_desktop(panel: Option<u32>) {
+fn screen_id(screen: &NSScreen) -> u32 {
+    let description = screen.deviceDescription();
+    let key = NSString::from_str("NSScreenNumber");
+    description.objectForKey(&key).and_then(|value| value.downcast::<NSNumber>().ok()).map(|number| number.unsignedIntValue()).unwrap_or(0)
+}
+
+fn screen_for_focused_app(mtm: MainThreadMarker, screens: &[Retained<NSScreen>], cg_frames: &[[f64; 4]]) -> Option<Retained<NSScreen>> {
+    let pid = frontmost_app()?;
+    if pid == std::process::id() as i32 {
+        let app = NSApplication::sharedApplication(mtm);
+        return app.keyWindow().or_else(|| app.mainWindow()).and_then(|window| window.screen());
+    }
+    let onscreen = onscreen_windows_for_pid(pid);
+    if onscreen.is_empty() {
+        return None;
+    }
+    let rect = match ax_focused_window_rect(pid) {
+        AxWindow::Rect(rect) => {
+            // Only trust the AX focused window if the app actually has an on-screen window on an
+            // active Space overlapping it (avoids stranding on an off-Space or minimized window).
+            let index = screen_index_for_rect(cg_frames, rect)?;
+            let screen_rect = cg_frames[index];
+            if onscreen.iter().any(|&window| overlap_area(window, rect) > 0.0 || overlap_area(window, screen_rect) > 0.0) {
+                return Some(screens[index].clone());
+            }
+            return None;
+        }
+        // The app explicitly has no focused window (e.g. Finder after clicking empty Desktop).
+        AxWindow::NoWindow => return None,
+        // AX unavailable or unsupported by this app: use its topmost normal on-screen window.
+        AxWindow::Unavailable => onscreen[0],
+    };
+    screen_index_for_rect(cg_frames, rect).map(|index| screens[index].clone())
+}
+
+enum AxWindow {
+    Rect([f64; 4]),
+    NoWindow,
+    Unavailable,
+}
+
+fn ax_focused_window_rect(pid: i32) -> AxWindow {
+    if !accessibility_allowed() {
+        return AxWindow::Unavailable;
+    }
+    // SAFETY: AXUIElementCreateApplication returns an owned AXUIElementRef (or null), released by OwnedCf.
+    let Some(app) = OwnedCf::new(unsafe { AXUIElementCreateApplication(pid) }) else {
+        return AxWindow::Unavailable;
+    };
+    let focused_attr = NSString::from_str("AXFocusedWindow");
+    let mut raw_window: Ref = std::ptr::null();
+    // SAFETY: `app.0` is valid and `focused_attr` is toll-free bridged to CFStringRef.
+    let err = unsafe { AXUIElementCopyAttributeValue(app.0, Retained::as_ptr(&focused_attr).cast(), &mut raw_window) };
+    if err == AX_NO_VALUE {
+        return AxWindow::NoWindow;
+    }
+    if err != AX_SUCCESS {
+        return AxWindow::Unavailable;
+    }
+    let Some(window) = OwnedCf::new(raw_window) else {
+        return AxWindow::NoWindow;
+    };
+    let pos_attr = NSString::from_str("AXPosition");
+    let size_attr = NSString::from_str("AXSize");
+    let (mut raw_pos, mut raw_size): (Ref, Ref) = (std::ptr::null(), std::ptr::null());
+    // SAFETY: `window.0` is valid and attributes are toll-free bridged CFStringRefs.
+    let pos_ok = unsafe { AXUIElementCopyAttributeValue(window.0, Retained::as_ptr(&pos_attr).cast(), &mut raw_pos) } == AX_SUCCESS;
+    let size_ok = unsafe { AXUIElementCopyAttributeValue(window.0, Retained::as_ptr(&size_attr).cast(), &mut raw_size) } == AX_SUCCESS;
+    let (Some(pos_val), Some(size_val)) = (OwnedCf::new(raw_pos).filter(|_| pos_ok), OwnedCf::new(raw_size).filter(|_| size_ok)) else {
+        return AxWindow::Unavailable;
+    };
+    let (mut point, mut size) = (CgPoint::default(), CgSize::default());
+    // SAFETY: `AXValueGetValue` writes into `point` and `size` matching the requested AXValueType.
+    let got_pos = unsafe { AXValueGetValue(pos_val.0, AX_VALUE_CGPOINT, (&mut point as *mut CgPoint).cast()) };
+    let got_size = unsafe { AXValueGetValue(size_val.0, AX_VALUE_CGSIZE, (&mut size as *mut CgSize).cast()) };
+    if got_pos && got_size && size.width > 0.0 && size.height > 0.0 {
+        AxWindow::Rect([point.x, point.y, size.width, size.height])
+    } else {
+        AxWindow::Unavailable
+    }
+}
+
+/// Normal-layer (layer 0) visible on-screen window bounds in CG top-left coordinates for `pid`,
+/// in front-to-back order. Only windows on currently active Spaces are returned.
+fn onscreen_windows_for_pid(pid: i32) -> Vec<[f64; 4]> {
+    // SAFETY: CGWindowListCopyWindowInfo returns an owned CFArrayRef (or null), released by OwnedCf.
+    let Some(list) = OwnedCf::new(unsafe { CGWindowListCopyWindowInfo(WINDOW_LIST_ON_SCREEN_ONLY | WINDOW_LIST_EXCLUDE_DESKTOP, 0) }) else {
+        return Vec::new();
+    };
+    let key_pid = NSString::from_str("kCGWindowOwnerPID");
+    let key_layer = NSString::from_str("kCGWindowLayer");
+    let key_alpha = NSString::from_str("kCGWindowAlpha");
+    let key_bounds = NSString::from_str("kCGWindowBounds");
+    // SAFETY: `list.0` is a valid CFArrayRef of CFDictionaryRef window entries.
+    let count = unsafe { CFArrayGetCount(list.0) };
+    let mut rects = Vec::new();
+    for index in 0..count {
+        // SAFETY: `index` is within `0..count`; returned dict is borrowed from `list`.
+        let dict = unsafe { CFArrayGetValueAtIndex(list.0, index) };
+        if dict.is_null() {
+            continue;
+        }
+        let owner = cf_dict_i32(dict, &key_pid);
+        if owner != Some(pid) {
+            continue;
+        }
+        if cf_dict_i32(dict, &key_layer) != Some(0) {
+            continue;
+        }
+        if cf_dict_f64(dict, &key_alpha).is_some_and(|alpha| alpha <= 0.0) {
+            continue;
+        }
+        // SAFETY: `dict` is valid and `key_bounds` is a toll-free bridged CFStringRef.
+        let bounds_dict = unsafe { CFDictionaryGetValue(dict, Retained::as_ptr(&key_bounds).cast()) };
+        if bounds_dict.is_null() {
+            continue;
+        }
+        let mut rect = CgRect::default();
+        // SAFETY: `bounds_dict` is a CFDictionaryRef and `rect` is a valid out-pointer.
+        if unsafe { CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect) } && rect.size.width > 0.0 && rect.size.height > 0.0 {
+            rects.push([rect.origin.x, rect.origin.y, rect.size.width, rect.size.height]);
+        }
+    }
+    rects
+}
+
+fn cf_dict_i32(dict: Ref, key: &NSString) -> Option<i32> {
+    // SAFETY: `dict` is a valid CFDictionaryRef and `key` is toll-free bridged to CFStringRef.
+    let value = unsafe { CFDictionaryGetValue(dict, (key as *const NSString).cast()) };
+    if value.is_null() {
+        return None;
+    }
+    let mut out = 0i32;
+    // SAFETY: `out` matches `CF_NUMBER_SINT32`.
+    unsafe { CFNumberGetValue(value, CF_NUMBER_SINT32, (&mut out as *mut i32).cast()) }.then_some(out)
+}
+
+fn cf_dict_f64(dict: Ref, key: &NSString) -> Option<f64> {
+    // SAFETY: `dict` is a valid CFDictionaryRef and `key` is toll-free bridged to CFStringRef.
+    let value = unsafe { CFDictionaryGetValue(dict, (key as *const NSString).cast()) };
+    if value.is_null() {
+        return None;
+    }
+    let mut out = 0f64;
+    // SAFETY: `out` matches `CF_NUMBER_DOUBLE`.
+    unsafe { CFNumberGetValue(value, CF_NUMBER_DOUBLE, (&mut out as *mut f64).cast()) }.then_some(out)
+}
+
+fn overlap_area(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let w = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
+    let h = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
+    if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
+}
+
+fn screen_index_for_rect(screens: &[[f64; 4]], rect: [f64; 4]) -> Option<usize> {
+    screens
+        .iter()
+        .enumerate()
+        .map(|(index, &screen)| (index, overlap_area(screen, rect)))
+        .filter(|&(_, area)| area > 0.0)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
+}
+
+fn screen_index_for_point(appkit_screens: &[[f64; 4]], (x, y): (f64, f64)) -> Option<usize> {
+    // Match AppKit/Rune containment first (includes the top menu-bar edge `y == origin.y + height`).
+    if let Some(index) = appkit_screens.iter().position(|&[ox, oy, w, h]| x >= ox && x < ox + w && y > oy && y <= oy + h) {
+        return Some(index);
+    }
+    if let Some(index) = appkit_screens.iter().position(|&[ox, oy, w, h]| x >= ox && x <= ox + w && y >= oy && y <= oy + h) {
+        return Some(index);
+    }
+    appkit_screens
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let dist = |[ox, oy, w, h]: &[f64; 4]| {
+                let dx = x - x.clamp(*ox, *ox + *w);
+                let dy = y - y.clamp(*oy, *oy + *h);
+                dx * dx + dy * dy
+            };
+            dist(a).total_cmp(&dist(b))
+        })
+        .map(|(index, _)| index)
+}
+
+/// Keeps the indicator panel on the active desktop/Space and Stage Manager stage.
+///
+/// Returns `true` once a visible panel has been verified or repaired, or `false` if the panel
+/// has not ordered in yet. When a visible panel is not on the active Space (or `force` is set
+/// after a coalesced hide/show), orders it out, switches to `MoveToActiveSpace` with
+/// `FullScreenAuxiliary` and `CanJoinAllApplications`, restores its window level, and orders it
+/// front without activating Blah.
+pub fn ensure_on_active_space(panel: Option<u32>, level: isize, force: bool) -> bool {
     use objc2_app_kit::NSWindowCollectionBehavior as Behavior;
-    let (Some(mtm), Some(number)) = (MainThreadMarker::new(), panel) else { return };
-    if let Some(panel) = NSApplication::sharedApplication(mtm).windowWithWindowNumber(number as isize) {
-        // The same set Rune gives its overlays.
-        panel.setCollectionBehavior(Behavior::CanJoinAllSpaces | Behavior::Stationary | Behavior::IgnoresCycle | Behavior::FullScreenAuxiliary | Behavior::CanJoinAllApplications);
+    let (Some(mtm), Some(number)) = (MainThreadMarker::new(), panel) else { return false };
+    let Some(panel) = NSApplication::sharedApplication(mtm).windowWithWindowNumber(number as isize) else { return false };
+    if !panel.isVisible() {
+        return false;
+    }
+    let required = Behavior::Stationary | Behavior::IgnoresCycle | Behavior::FullScreenAuxiliary | Behavior::CanJoinAllApplications;
+    let behavior = panel.collectionBehavior();
+    let off_space = !panel.isOnActiveSpace();
+    let missing_flags = !behavior.contains(required) || (!behavior.contains(Behavior::CanJoinAllSpaces) && !behavior.contains(Behavior::MoveToActiveSpace));
+    if !force && !off_space && !missing_flags && panel.level() == level {
+        return true;
+    }
+    if off_space || force {
+        // `CanJoinAllSpaces` can lose Space membership in WindowServer under Stage Manager or
+        // after full-screen transitions. Ordering out and re-showing with `MoveToActiveSpace`
+        // moves the panel straight onto whichever Space is active now.
+        panel.orderOut(None);
+        panel.setCollectionBehavior(Behavior::MoveToActiveSpace | required);
+        panel.setLevel(level);
+        panel.orderFrontRegardless();
+    } else {
+        let space = if behavior.contains(Behavior::MoveToActiveSpace) { Behavior::MoveToActiveSpace } else { Behavior::CanJoinAllSpaces };
+        panel.setCollectionBehavior(space | required);
+        panel.setLevel(level);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_screen_with_largest_window_overlap() {
+        let screens = [[0.0, 0.0, 1512.0, 982.0], [1512.0, 0.0, 2560.0, 1440.0]];
+        assert_eq!(screen_index_for_rect(&screens, [1600.0, 100.0, 1200.0, 800.0]), Some(1));
+        // Window straddling both monitors picks the one holding most of its area.
+        assert_eq!(screen_index_for_rect(&screens, [1400.0, 100.0, 600.0, 500.0]), Some(1));
+        assert_eq!(screen_index_for_rect(&screens, [1000.0, 100.0, 600.0, 500.0]), Some(0));
+        assert_eq!(screen_index_for_rect(&screens, [5000.0, 0.0, 200.0, 200.0]), None);
+    }
+
+    #[test]
+    fn pointer_lookup_includes_top_menu_bar_edge_and_boundaries() {
+        let screens = [[0.0, 0.0, 1512.0, 982.0], [1512.0, 0.0, 2560.0, 1440.0]];
+        // Exact top edge of secondary display (y == origin.y + height) must still match display 1.
+        assert_eq!(screen_index_for_point(&screens, (2000.0, 1440.0)), Some(1));
+        // Exact top edge of primary display.
+        assert_eq!(screen_index_for_point(&screens, (700.0, 982.0)), Some(0));
+        // Exact bottom-left corner (0, 0).
+        assert_eq!(screen_index_for_point(&screens, (0.0, 0.0)), Some(0));
+        // Rightmost pixel of secondary display.
+        assert_eq!(screen_index_for_point(&screens, (4072.0, 500.0)), Some(1));
     }
 }

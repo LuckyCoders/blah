@@ -5,7 +5,7 @@ use super::{CHECK_CIRCLE, PLAY, RESET, caption, cell, form, line, problem, secti
 use crate::app::{App, Permission};
 use crate::models;
 use crate::platform;
-use crate::prefs::{BARS_HEIGHT_RANGE, BARS_WIDTH_RANGE, DictationKey, DropColor, IndicatorStyle, Sound};
+use crate::prefs::{BARS_HEIGHT_RANGE, BARS_WIDTH_RANGE, DictationKey, DropColor, IndicatorAnimation, IndicatorStyle, Sound};
 use crate::ui::{Page, go};
 use rune::color::srgb_decode;
 use rune::{Color, El, Shape, ShapeGradient, canvas, col, el, icon, row, text};
@@ -192,14 +192,23 @@ fn indicator(app: &App, k: &Kit) -> El {
             app.core.preview_indicator();
         }
     });
+    let anim_names = IndicatorAnimation::ALL.map(|(_, name)| name);
+    let anim_current = IndicatorAnimation::ALL.iter().position(|(animation, _)| *animation == prefs.indicator_animation);
+    let animation = SegmentedControl::new(&anim_names, anim_current).label("Animation").on_pick(|app: &mut App, index, _| {
+        let animation = IndicatorAnimation::ALL[index].0;
+        if app.core.prefs.indicator_animation != animation {
+            app.core.change(|prefs| prefs.indicator_animation = animation);
+            app.core.preview_indicator();
+        }
+    });
     let preview = Button::new("Preview").on_press(|app: &mut App| app.core.preview_indicator()).build(k);
     let (detail, footer) = if floating {
         let position = usize::from(prefs.position).min(8);
         let name = col().gap(6.0).items_start().grow(1.0).child(text("Position").font(k.ty.ui).color(k.c.text_base));
         let name = name.child(text(POSITIONS[position]).font(k.ty.caption()).color(k.c.text_muted)).child(preview);
-        (row().w_full().px(14.0).py(12.0).gap(16.0).center_y().child(name).child(position_picker(k, position)), "Appears on the display containing your pointer.")
+        (row().w_full().px(14.0).py(12.0).gap(16.0).center_y().child(name).child(position_picker(k, position)), "Appears on your active display.")
     } else {
-        let footer = "Appears on the display containing your pointer. Displays without a notch show it at the top center.";
+        let footer = "Appears on your active display. Displays without a notch show it at the top center.";
         (line(k, "Grows out of the notch, with a word for what Blah is doing.", preview), footer)
     };
     let mut rows = vec![line(k, "Style", style.build(k))];
@@ -211,6 +220,7 @@ fn indicator(app: &App, k: &Kit) -> El {
         IndicatorStyle::Drop => rows.push(line(k, "Color", color_picker(k, prefs.drop_color))),
         IndicatorStyle::Notch => {}
     }
+    rows.push(line(k, "Animation", animation.build(k)));
     rows.push(detail);
     section(k, "Recording indicator", rows, footer)
 }

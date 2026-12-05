@@ -61,6 +61,19 @@ impl DropColor {
     pub const ALL: [(DropColor, &str); 3] = [(DropColor::Sky, "Sky"), (DropColor::Sunset, "Sunset"), (DropColor::Emerald, "Emerald")];
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IndicatorAnimation {
+    None,
+    Fade,
+    #[serde(other)]
+    Zoom,
+}
+
+impl IndicatorAnimation {
+    pub const ALL: [(IndicatorAnimation, &str); 3] = [(IndicatorAnimation::None, "None"), (IndicatorAnimation::Fade, "Fade"), (IndicatorAnimation::Zoom, "Zoom")];
+}
+
 /// A system sound. The names are the macOS ones; Windows plays four of its own in their place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Sound {
@@ -109,6 +122,7 @@ pub struct Prefs {
     pub languages: Vec<String>,
     pub replacements: Vec<Replacement>,
     pub indicator: IndicatorStyle,
+    pub indicator_animation: IndicatorAnimation,
     pub drop_color: DropColor,
     pub bars_width: f32,
     pub bars_height: f32,
@@ -133,6 +147,7 @@ impl Default for Prefs {
             languages: vec!["en".into()],
             replacements: Vec::new(),
             indicator: IndicatorStyle::Bars,
+            indicator_animation: IndicatorAnimation::Zoom,
             drop_color: DropColor::Sky,
             bars_width: DEFAULT_BARS_WIDTH,
             bars_height: DEFAULT_BARS_HEIGHT,
@@ -189,7 +204,17 @@ mod tests {
     #[test]
     fn a_style_that_no_longer_exists_does_not_reset_the_other_settings() {
         let prefs: Prefs = serde_json::from_str(r#"{"indicator":"orb","orb_position":2,"model":"fr-de","key":{"code":80,"label":"F19"}}"#).unwrap();
-        assert_eq!((prefs.indicator, prefs.position, prefs.model.as_str(), prefs.key.code), (IndicatorStyle::Bars, 2, "fr-de", 80));
+        assert_eq!(
+            (prefs.indicator, prefs.indicator_animation, prefs.position, prefs.model.as_str(), prefs.key.code),
+            (IndicatorStyle::Bars, IndicatorAnimation::Zoom, 2, "fr-de", 80)
+        );
         assert_eq!(serde_json::to_value(IndicatorStyle::Notch).unwrap(), "notch");
+        assert_eq!(serde_json::to_value(IndicatorAnimation::Fade).unwrap(), "fade");
+    }
+
+    #[test]
+    fn unknown_indicator_animation_falls_back_to_zoom() {
+        let prefs: Prefs = serde_json::from_str(r#"{"indicator_animation":"bounce"}"#).unwrap();
+        assert_eq!(prefs.indicator_animation, IndicatorAnimation::Zoom);
     }
 }
