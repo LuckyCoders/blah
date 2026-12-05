@@ -1,0 +1,22 @@
+[package]
+name = "blah-android"
+version = "2.3.0"
+edition = "2024"
+publish = false
+description = "The Android keyboard's native half: Blah's speech engine and model downloads, called from Kotlin."
+
+[lib]
+name = "blah"
+crate-type = ["cdylib"]
+
+# Keep these equal to the desktop app's, since its engine and model files are compiled in here.
+[dependencies]
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "5144cc9dc6251fc6f451d59f3431e1664ab07fc3" }
+flate2 = "1"
+ureq = "3"
+jni = "0.21"
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+strip = true

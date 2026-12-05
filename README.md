@@ -2,7 +2,7 @@
 
 ![Blah: hold the key, speak while the bars move with your voice, then release to insert the transcript into your app.](Artwork/readme/banner.png)
 
-A small local dictation app for macOS and Windows, inspired by [Hex](https://github.com/kitlangton/Hex). Hold a key, speak, and Blah pastes the transcript into your app. Transcription runs on your computer.
+A small local dictation app for macOS, Windows, and Android, inspired by [Hex](https://github.com/kitlangton/Hex). Hold a key (or tap the mic on Android), speak, and Blah inserts the transcript into your app. Transcription runs on your device.
 
 Blah is written in Rust. [Rune](https://github.com/anomalyco/rune) draws the interface and [tinyasr](https://github.com/dkaraush/tinyasr) runs the speech models, the same ones Telegram uses for on-device transcription.
 
@@ -11,9 +11,9 @@ Blah is written in Rust. [Rune](https://github.com/anomalyco/rune) draws the int
 
 ## Download
 
-Get the latest build for macOS or Windows from [Releases](https://github.com/kopenkinda/blah/releases).
+Get the latest build for macOS, Windows, or Android from [Releases](https://github.com/kopenkinda/blah/releases).
 
-Neither build is signed by Apple or Microsoft. On a Mac, open Blah once, then choose Open Anyway under Privacy & Security in System Settings. On Windows, choose More info and then Run anyway.
+None of the builds are signed by Apple, Microsoft, or Google Play. On a Mac, open Blah once, then choose Open Anyway under Privacy & Security in System Settings. On Windows, choose More info and then Run anyway. On Android (Android 12 or later, arm64), allow installing from your browser or file manager once, then open Blah to grant microphone access, enable the keyboard, and download a model.
 
 ## Use
 
@@ -114,7 +114,17 @@ cargo build --release
 
 The app is the single file `target\release\blah.exe`. Put it anywhere and open it. It is not signed, so Windows may ask before opening a copy that was downloaded.
 
-A Mac cannot build the Windows app, so GitHub builds it and checks that it starts for every pull request and every push to `main`, and keeps the result as `Blah-windows-x64` on the run's page under Actions.
+A Mac cannot build the Windows app, so GitHub builds macOS, Windows, and Android on every pull request and push to `main`, and publishes a GitHub Release automatically whenever the version in `Cargo.toml` increases.
+
+### Android
+
+Requires Android SDK (API 37), NDK `30.0.16248370`, Java 21 or later, and Rust with the `aarch64-linux-android` target.
+
+```sh
+cd android && ./gradlew assembleRelease
+```
+
+The APK is at `android/build/outputs/apk/release/Blah-release.apk`. Set `BLAH_KEYSTORE`, `BLAH_KEYSTORE_PASSWORD`, `BLAH_KEY_ALIAS`, and `BLAH_KEY_PASSWORD` to sign with a release keystore; otherwise it signs with the debug keystore.
 
 ## License
 

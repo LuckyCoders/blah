@@ -1,0 +1,208 @@
+# Builds Blah for macOS, Windows, and Android on every PR and push to main.
+# When a push to main introduces a new version in Cargo.toml (or when a v* tag
+# is pushed or the workflow is dispatched manually), publishes a GitHub Release
+# with macOS zip, Windows zip, and Android APK downloads.
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable
+      - run: cargo test
+      - run: cargo build --release
+      - name: Package Blah.app
+        run: |
+          app="$PWD/.build/Blah.app"
+          rm -rf "$app" dist
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          cp target/release/blah "$app/Contents/MacOS/Blah"
+          cp Resources/Info.plist "$app/Contents/Info.plist"
+          cp LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
+
+          # Pick the newest installed Xcode so Icon Composer (.icon) compiles cleanly.
+          newest_xcode=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$newest_xcode" ]; then
+            export DEVELOPER_DIR="$newest_xcode/Contents/Developer"
+          fi
+          actool="$(xcrun --find actool)"
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          "$actool" Artwork/Blah.icon \
+            --compile "$app/Contents/Resources" \
+            --output-format human-readable-text --notices --warnings --errors \
+            --output-partial-info-plist .build/icon-info.plist \
+            --app-icon Blah --include-all-app-icons \
+            --enable-on-demand-resources NO --development-region en \
+            --target-device mac --minimum-deployment-target "$sdk" --platform macosx
+
+          codesign --force --deep --sign - --entitlements Resources/Blah.entitlements "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" dist/Blah-macos-arm64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Blah-macos-arm64
+          path: dist/Blah-macos-arm64.zip
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable
+      - run: cargo build --release
+      - name: Check that the app starts and keeps running
+        run: |
+          $app = Start-Process target/release/blah.exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($app.HasExited) { throw "Blah exited with code $($app.ExitCode) soon after starting." }
+          Stop-Process -Id $app.Id
+      - name: Collect the app and its licenses
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/blah.exe dist/Blah.exe
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Blah-windows-x64
+          path: dist
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Rust Android target
+        run: |
+          rustup update stable
+          rustup target add aarch64-linux-android
+      - name: Install Android SDK platform and NDK
+        run: |
+          sdk_root="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          sdkmanager=$(find "$sdk_root/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          if [ -z "$sdkmanager" ]; then
+            echo "sdkmanager not found under $sdk_root" >&2
+            exit 1
+          fi
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "ndk;30.0.16248370"
+      - name: Decode optional release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/blah.keystore"
+            echo "BLAH_KEYSTORE=$RUNNER_TEMP/blah.keystore" >> "$GITHUB_ENV"
+          fi
+      - name: Build Android APK
+        working-directory: android
+        env:
+          BLAH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          BLAH_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          BLAH_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+      - name: Collect and verify APK
+        run: |
+          apk="android/build/outputs/apk/release/Blah-release.apk"
+          test -f "$apk"
+          unzip -l "$apk" | grep -q "lib/arm64-v8a/libblah.so"
+          mkdir -p dist
+          cp "$apk" dist/Blah-android-arm64.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Blah-android-arm64
+          path: dist/Blah-android-arm64.apk
+
+  release:
+    needs: [macos, windows, android]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Determine release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          tag="v${version}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            exists=true
+          else
+            exists=false
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
+          if [ "$exists" = "true" ] && [ "${{ github.ref_type }}" != "tag" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download build artifacts
+        if: steps.meta.outputs.publish == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+      - name: Prepare release assets and notes
+        if: steps.meta.outputs.publish == 'true'
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          tag="${{ steps.meta.outputs.tag }}"
+          mkdir -p release-assets
+          cp artifacts/Blah-macos-arm64/Blah-macos-arm64.zip release-assets/
+          cp artifacts/Blah-android-arm64/Blah-android-arm64.apk release-assets/
+          (cd artifacts/Blah-windows-x64 && zip -r ../../release-assets/Blah-windows-x64.zip .)
+
+          if [ -f RELEASE_NOTES.md ] && head -n 1 RELEASE_NOTES.md | grep -qx "<!-- release: ${version} -->"; then
+            tail -n +2 RELEASE_NOTES.md > release-notes.md
+          else
+            cat > release-notes.md <<EOF
+          ## Downloads
+
+          - **macOS**, Apple silicon: \`Blah-macos-arm64.zip\`. Unzip and move Blah to Applications.
+          - **Windows**, 64-bit, Windows 10 or later: \`Blah-windows-x64.zip\`. Unzip and open \`Blah.exe\`.
+          - **Android**, Android 12 or later, arm64: \`Blah-android-arm64.apk\`. Install the APK, allow microphone access, turn on the Blah keyboard in system settings, and download a model.
+
+          None of the builds are signed by Apple, Microsoft, or Google Play. On a Mac, open Blah once, then choose Open Anyway under Privacy & Security in System Settings. On Windows, choose More info and then Run anyway.
+
+          Blah's own code is MIT. tinyasr and its models are GPL-3.0-or-later, so these builds fall under the GPL as a whole. The source is this repository at the \`${tag}\` tag.
+          EOF
+          fi
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          tag="${{ steps.meta.outputs.tag }}"
+          if [ "${{ steps.meta.outputs.exists }}" = "true" ]; then
+            gh release upload "$tag" --clobber \
+              release-assets/Blah-macos-arm64.zip \
+              release-assets/Blah-windows-x64.zip \
+              release-assets/Blah-android-arm64.apk
+          else
+            gh release create "$tag" \
+              --target "$GITHUB_SHA" \
+              --title "Blah ${version}" \
+              --notes-file release-notes.md \
+              release-assets/Blah-macos-arm64.zip \
+              release-assets/Blah-windows-x64.zip \
+              release-assets/Blah-android-arm64.apk
+          fi

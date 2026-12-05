@@ -1,0 +1,6 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+# Built from rust/ by the `rust` task.
+src/main/jniLibs/
