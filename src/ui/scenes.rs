@@ -15,13 +15,13 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
         core.status.text = "Allow access to start dictating".into();
         core.status.notice = Some("Blah cannot hear the dictation key until Input Monitoring is allowed.".into());
         core.login.needs_approval = true;
-        core.key_capture = Some(KeyCapture { candidate: None, message: Some("Press one key. Escape cancels.".into()) });
+        core.key_capture = Some(KeyCapture { candidate: None, message: Some("Press a key or combination. Escape cancels.".into()) });
     }),
     ("general-notch", |app| {
         ready(app, Page::General);
         let core = &mut app.core;
         core.prefs.indicator = IndicatorStyle::Notch;
-        core.prefs.key = DictationKey { code: 61, label: "Right Option".into() };
+        core.prefs.key = DictationKey::single(61, "Right Option");
         core.prefs.model = "ar".into();
         core.prefs.languages = vec!["ar".into(), "ar-EG".into()];
         core.installed.push("ar");

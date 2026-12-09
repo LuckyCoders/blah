@@ -8,7 +8,9 @@ use std::path::PathBuf;
 /// `~/Library/Application Support/Blah` on macOS and `%APPDATA%\Blah` on Windows.
 /// `RUNE_DIRS_ROOT` moves it for isolated runs.
 pub fn data_dir() -> PathBuf {
-    rune::dirs::AppDirs::new("Blah").map(|dirs| dirs.data().to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+    rune::dirs::AppDirs::new("Blah")
+        .map(|dirs| dirs.data().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// The key held to dictate: the system's code for the key and the name shown for it.
@@ -16,13 +18,68 @@ pub fn data_dir() -> PathBuf {
 pub struct DictationKey {
     pub code: u16,
     pub label: String,
+    /// Additional keys in a chord. An empty list keeps the old single-key JSON format;
+    /// `code` is always the first key for both old and new preferences.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codes: Vec<u16>,
 }
 
 impl DictationKey {
     /// The key Blah starts with: Globe on a Mac, Right Ctrl on Windows.
     pub fn standard() -> Self {
         let (code, label) = platform::DEFAULT_KEY;
-        Self { code, label: label.into() }
+        Self {
+            code,
+            label: label.into(),
+            codes: Vec::new(),
+        }
+    }
+
+    pub fn single(code: u16, label: impl Into<String>) -> Self {
+        Self {
+            code,
+            label: label.into(),
+            codes: Vec::new(),
+        }
+    }
+
+    /// Returns all physical keys in this binding, including the legacy `code` field.
+    pub fn code_list(&self) -> Vec<u16> {
+        if self.codes.is_empty() {
+            vec![self.code]
+        } else {
+            self.codes.clone()
+        }
+    }
+
+    /// Builds a binding from the order in which the keys were pressed.
+    pub fn from_codes(codes: Vec<u16>, labels: Vec<String>) -> Self {
+        let mut codes = codes;
+        codes.dedup();
+        let labels = labels.into_iter().take(codes.len()).collect::<Vec<_>>();
+        let code = codes.first().copied().unwrap_or(platform::DEFAULT_KEY.0);
+        let label = if labels.is_empty() {
+            format!("Key {code}")
+        } else {
+            labels.join(" + ")
+        };
+        let codes = (codes.len() > 1).then_some(codes).unwrap_or_default();
+        Self { code, label, codes }
+    }
+
+    /// Normalizes a file written by an older version or by a hand edit.
+    pub fn normalize(&mut self) {
+        if self.codes.is_empty() {
+            return;
+        }
+        self.codes.retain(|code| *code != 0);
+        self.codes.dedup();
+        if let Some(&first) = self.codes.first() {
+            self.code = first;
+        }
+        if self.codes.len() <= 1 {
+            self.codes.clear();
+        }
     }
 }
 
@@ -45,7 +102,11 @@ pub enum IndicatorStyle {
 }
 
 impl IndicatorStyle {
-    pub const ALL: [(IndicatorStyle, &str); 3] = [(IndicatorStyle::Bars, "Bars"), (IndicatorStyle::Notch, "Notch"), (IndicatorStyle::Drop, "Drop")];
+    pub const ALL: [(IndicatorStyle, &str); 3] = [
+        (IndicatorStyle::Bars, "Bars"),
+        (IndicatorStyle::Notch, "Notch"),
+        (IndicatorStyle::Drop, "Drop"),
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +119,11 @@ pub enum DropColor {
 }
 
 impl DropColor {
-    pub const ALL: [(DropColor, &str); 3] = [(DropColor::Sky, "Sky"), (DropColor::Sunset, "Sunset"), (DropColor::Emerald, "Emerald")];
+    pub const ALL: [(DropColor, &str); 3] = [
+        (DropColor::Sky, "Sky"),
+        (DropColor::Sunset, "Sunset"),
+        (DropColor::Emerald, "Emerald"),
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +136,11 @@ pub enum IndicatorAnimation {
 }
 
 impl IndicatorAnimation {
-    pub const ALL: [(IndicatorAnimation, &str); 3] = [(IndicatorAnimation::None, "None"), (IndicatorAnimation::Fade, "Fade"), (IndicatorAnimation::Zoom, "Zoom")];
+    pub const ALL: [(IndicatorAnimation, &str); 3] = [
+        (IndicatorAnimation::None, "None"),
+        (IndicatorAnimation::Fade, "Fade"),
+        (IndicatorAnimation::Zoom, "Zoom"),
+    ];
 }
 
 /// A system sound. The names are the macOS ones; Windows plays four of its own in their place.
@@ -85,7 +154,13 @@ pub enum Sound {
 }
 
 impl Sound {
-    pub const ALL: [Sound; 5] = [Sound::Off, Sound::Pop, Sound::Tink, Sound::Bottle, Sound::Frog];
+    pub const ALL: [Sound; 5] = [
+        Sound::Off,
+        Sound::Pop,
+        Sound::Tink,
+        Sound::Bottle,
+        Sound::Frog,
+    ];
 
     /// The name shown, which is also the sound's file name in the system's folder of sounds.
     pub fn name(self) -> &'static str {
@@ -113,6 +188,9 @@ pub const DEFAULT_BARS_HEIGHT: f32 = 34.0;
 #[serde(default)]
 pub struct Prefs {
     pub key: DictationKey,
+    /// Play the start and stop cue when the dictation binding is pressed and released.
+    #[serde(default = "default_key_sounds")]
+    pub key_sounds: bool,
     /// Priority order. Dictation uses the first one that is connected.
     pub microphones: Vec<Microphone>,
     /// A model ID from `models::CATALOG`.
@@ -142,6 +220,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             key: DictationKey::standard(),
+            key_sounds: false,
             microphones: Vec::new(),
             model: "en-ru-uk".into(),
             languages: vec!["en".into()],
@@ -152,8 +231,8 @@ impl Default for Prefs {
             bars_width: DEFAULT_BARS_WIDTH,
             bars_height: DEFAULT_BARS_HEIGHT,
             position: 7,
-            start_sound: Sound::Off,
-            stop_sound: Sound::Off,
+            start_sound: Sound::Pop,
+            stop_sound: Sound::Tink,
             start_volume: 0.3,
             stop_volume: 0.3,
             live: false,
@@ -167,7 +246,9 @@ impl Prefs {
     }
 
     pub fn load() -> Self {
-        let mut prefs = match std::fs::read(Self::path()).map(|data| serde_json::from_slice::<Prefs>(&data)) {
+        let mut prefs = match std::fs::read(Self::path())
+            .map(|data| serde_json::from_slice::<Prefs>(&data))
+        {
             Ok(Ok(prefs)) => prefs,
             Ok(Err(_)) => {
                 // A file that cannot be read as settings is set aside, not written over.
@@ -176,11 +257,16 @@ impl Prefs {
             }
             Err(_) => Prefs::default(),
         };
+        prefs.key.normalize();
         prefs.position = prefs.position.min(8);
         prefs.start_volume = prefs.start_volume.clamp(0.0, 1.0);
         prefs.stop_volume = prefs.stop_volume.clamp(0.0, 1.0);
-        prefs.bars_width = prefs.bars_width.clamp(*BARS_WIDTH_RANGE.start(), *BARS_WIDTH_RANGE.end());
-        prefs.bars_height = prefs.bars_height.clamp(*BARS_HEIGHT_RANGE.start(), *BARS_HEIGHT_RANGE.end());
+        prefs.bars_width = prefs
+            .bars_width
+            .clamp(*BARS_WIDTH_RANGE.start(), *BARS_WIDTH_RANGE.end());
+        prefs.bars_height = prefs
+            .bars_height
+            .clamp(*BARS_HEIGHT_RANGE.start(), *BARS_HEIGHT_RANGE.end());
         prefs
     }
 
@@ -197,6 +283,10 @@ impl Prefs {
     }
 }
 
+fn default_key_sounds() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,16 +295,47 @@ mod tests {
     fn a_style_that_no_longer_exists_does_not_reset_the_other_settings() {
         let prefs: Prefs = serde_json::from_str(r#"{"indicator":"orb","orb_position":2,"model":"fr-de","key":{"code":80,"label":"F19"}}"#).unwrap();
         assert_eq!(
-            (prefs.indicator, prefs.indicator_animation, prefs.position, prefs.model.as_str(), prefs.key.code),
-            (IndicatorStyle::Bars, IndicatorAnimation::Zoom, 2, "fr-de", 80)
+            (
+                prefs.indicator,
+                prefs.indicator_animation,
+                prefs.position,
+                prefs.model.as_str(),
+                prefs.key.code
+            ),
+            (
+                IndicatorStyle::Bars,
+                IndicatorAnimation::Zoom,
+                2,
+                "fr-de",
+                80
+            )
         );
-        assert_eq!(serde_json::to_value(IndicatorStyle::Notch).unwrap(), "notch");
-        assert_eq!(serde_json::to_value(IndicatorAnimation::Fade).unwrap(), "fade");
+        assert!(!prefs.key_sounds);
+        assert_eq!(
+            serde_json::to_value(IndicatorStyle::Notch).unwrap(),
+            "notch"
+        );
+        assert_eq!(
+            serde_json::to_value(IndicatorAnimation::Fade).unwrap(),
+            "fade"
+        );
     }
 
     #[test]
     fn unknown_indicator_animation_falls_back_to_zoom() {
         let prefs: Prefs = serde_json::from_str(r#"{"indicator_animation":"bounce"}"#).unwrap();
         assert_eq!(prefs.indicator_animation, IndicatorAnimation::Zoom);
+    }
+
+    #[test]
+    fn a_chord_round_trips_and_old_single_key_stays_compatible() {
+        let key = DictationKey::from_codes(vec![162, 120], vec!["Ctrl".into(), "F9".into()]);
+        let encoded = serde_json::to_string(&key).unwrap();
+        assert!(encoded.contains("\"codes\""));
+        let decoded: DictationKey = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.code_list(), vec![162, 120]);
+
+        let old: DictationKey = serde_json::from_str(r#"{"code":120,"label":"F9"}"#).unwrap();
+        assert_eq!(old.code_list(), vec![120]);
     }
 }

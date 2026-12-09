@@ -76,6 +76,32 @@ jobs:
           name: Blah-windows-x64
           path: dist
 
+  windows-arm64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup update stable
+          rustup target add aarch64-pc-windows-msvc
+      - name: Build Windows ARM64
+        run: cargo build --release --target aarch64-pc-windows-msvc
+      - name: Check the ARM64 binary
+        run: |
+          $path = "target/aarch64-pc-windows-msvc/release/blah.exe"
+          $bytes = [System.IO.File]::ReadAllBytes($path)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          if ($machine -ne 0xaa64) { throw "Expected an ARM64 PE binary, got machine 0x{0:x4}." -f $machine }
+      - name: Collect the app and its licenses
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/aarch64-pc-windows-msvc/release/blah.exe dist/Blah.exe
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Blah-windows-arm64
+          path: dist
+
   android:
     runs-on: ubuntu-latest
     steps:
@@ -128,7 +154,7 @@ jobs:
           path: dist/Blah-android-arm64.apk
 
   release:
-    needs: [macos, windows, android]
+    needs: [macos, windows, windows-arm64, android]
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
@@ -169,6 +195,7 @@ jobs:
           cp artifacts/Blah-macos-arm64/Blah-macos-arm64.zip release-assets/
           cp artifacts/Blah-android-arm64/Blah-android-arm64.apk release-assets/
           (cd artifacts/Blah-windows-x64 && zip -r ../../release-assets/Blah-windows-x64.zip .)
+          (cd artifacts/Blah-windows-arm64 && zip -r ../../release-assets/Blah-windows-arm64.zip .)
 
           if [ -f RELEASE_NOTES.md ] && head -n 1 RELEASE_NOTES.md | grep -qx "<!-- release: ${version} -->"; then
             tail -n +2 RELEASE_NOTES.md > release-notes.md
@@ -178,6 +205,7 @@ jobs:
 
           - **macOS**, Apple silicon: \`Blah-macos-arm64.zip\`. Unzip and move Blah to Applications.
           - **Windows**, 64-bit, Windows 10 or later: \`Blah-windows-x64.zip\`. Unzip and open \`Blah.exe\`.
+          - **Windows**, ARM64, Windows 10 or later: \`Blah-windows-arm64.zip\`. Unzip and open \`Blah.exe\`.
           - **Android**, Android 12 or later, arm64: \`Blah-android-arm64.apk\`. Install the APK, allow microphone access, turn on the Blah keyboard in system settings, and download a model.
 
           None of the builds are signed by Apple, Microsoft, or Google Play. On a Mac, open Blah once, then choose Open Anyway under Privacy & Security in System Settings. On Windows, choose More info and then Run anyway.
@@ -196,6 +224,7 @@ jobs:
             gh release upload "$tag" --clobber \
               release-assets/Blah-macos-arm64.zip \
               release-assets/Blah-windows-x64.zip \
+              release-assets/Blah-windows-arm64.zip \
               release-assets/Blah-android-arm64.apk
           else
             gh release create "$tag" \
@@ -204,5 +233,6 @@ jobs:
               --notes-file release-notes.md \
               release-assets/Blah-macos-arm64.zip \
               release-assets/Blah-windows-x64.zip \
+              release-assets/Blah-windows-arm64.zip \
               release-assets/Blah-android-arm64.apk
           fi

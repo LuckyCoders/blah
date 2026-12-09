@@ -3,6 +3,7 @@
 
 use crate::dictation::{Event, Status};
 use crate::history::{self, Entry};
+use crate::keys;
 use crate::models::{self, Pack};
 use crate::platform;
 use crate::prefs::{DictationKey, Microphone, Prefs};
@@ -20,7 +21,10 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        App { core: Core::load(), ui: ui::State::default() }
+        App {
+            core: Core::load(),
+            ui: ui::State::default(),
+        }
     }
 }
 
@@ -40,7 +44,11 @@ pub struct Download {
 
 impl Download {
     pub fn new(id: &'static str, progress: f32) -> Self {
-        Download { id, progress, cancel: Arc::new(AtomicBool::new(false)) }
+        Download {
+            id,
+            progress,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
@@ -169,7 +177,12 @@ impl Core {
         if self.locked() || !self.installed.contains(&pack.id) {
             return;
         }
-        let language = language.and_then(|wanted| pack.languages.iter().map(|(code, _)| *code).find(|code| code.split('-').next() == Some(wanted)));
+        let language = language.and_then(|wanted| {
+            pack.languages
+                .iter()
+                .map(|(code, _)| *code)
+                .find(|code| code.split('-').next() == Some(wanted))
+        });
         self.change(|prefs| {
             prefs.model = pack.id.to_owned();
             prefs.languages = vec![language.unwrap_or(pack.default_language).to_owned()];
@@ -178,7 +191,9 @@ impl Core {
 
     /// Adds or removes a spoken language. The last one stays.
     pub fn toggle_language(&mut self, code: &str) {
-        let Some(pack) = self.selected_pack() else { return };
+        let Some(pack) = self.selected_pack() else {
+            return;
+        };
         if self.status.busy || !pack.languages.iter().any(|(known, _)| *known == code) {
             return;
         }
@@ -190,13 +205,20 @@ impl Core {
             } else {
                 prefs.languages.push(code.to_owned());
                 // Kept in the model's order, which is also the order shown.
-                prefs.languages.sort_by_key(|language| pack.languages.iter().position(|(known, _)| known == language));
+                prefs.languages.sort_by_key(|language| {
+                    pack.languages
+                        .iter()
+                        .position(|(known, _)| known == language)
+                });
             }
         });
     }
 
     pub fn download(&mut self, id: &str) {
-        let (Some(pack), None, Some(app)) = (models::pack(id), &self.download, self.app.clone()) else { return };
+        let (Some(pack), None, Some(app)) = (models::pack(id), &self.download, self.app.clone())
+        else {
+            return;
+        };
         let download = Download::new(pack.id, 0.0);
         let cancel = download.cancel.clone();
         self.download = Some(download);
@@ -264,7 +286,10 @@ impl Core {
 
     /// The microphone the next dictation will use.
     pub fn preferred_microphone(&self) -> Option<&Microphone> {
-        self.prefs.microphones.iter().find(|known| self.devices.iter().any(|device| device.id == known.id))
+        self.prefs
+            .microphones
+            .iter()
+            .find(|known| self.devices.iter().any(|device| device.id == known.id))
     }
 
     pub fn is_connected(&self, microphone: &Microphone) -> bool {
@@ -272,8 +297,16 @@ impl Core {
     }
 
     pub fn move_microphone(&mut self, index: usize, up: bool) {
-        let other = if up { index.checked_sub(1) } else { Some(index + 1) };
-        let Some(other) = other.filter(|&other| other < self.prefs.microphones.len() && index < self.prefs.microphones.len()) else { return };
+        let other = if up {
+            index.checked_sub(1)
+        } else {
+            Some(index + 1)
+        };
+        let Some(other) = other.filter(|&other| {
+            other < self.prefs.microphones.len() && index < self.prefs.microphones.len()
+        }) else {
+            return;
+        };
         if !self.status.busy {
             self.change(|prefs| prefs.microphones.swap(index, other));
         }
@@ -292,12 +325,17 @@ impl Core {
 
     fn refresh_login(&mut self) {
         let status = login_item_status();
-        self.login.enabled = matches!(status, LoginItemStatus::Enabled | LoginItemStatus::RequiresApproval);
+        self.login.enabled = matches!(
+            status,
+            LoginItemStatus::Enabled | LoginItemStatus::RequiresApproval
+        );
         self.login.needs_approval = status == LoginItemStatus::RequiresApproval;
     }
 
     pub fn set_launch_at_login(&mut self, enabled: bool) {
-        self.login.error = set_login_item(enabled).err().map(|error| format!("Could not change launch at login. {error:?}"));
+        self.login.error = set_login_item(enabled)
+            .err()
+            .map(|error| format!("Could not change launch at login. {error:?}"));
         self.refresh_login();
     }
 
@@ -308,12 +346,30 @@ impl Core {
         if self.status.busy || self.key_capture.is_some() {
             return;
         }
-        self.key_capture = Some(KeyCapture { candidate: None, message: Some("Press one key. Escape cancels.".into()) });
+        self.key_capture = Some(KeyCapture {
+            candidate: None,
+            message: Some("Press a key or combination. Escape cancels.".into()),
+        });
+        let Some(events) = self.events.clone() else {
+            self.key_capture = None;
+            self.status.notice = Some(platform::CANNOT_LISTEN.into());
+            return;
+        };
+        let listening = keys::start(move |key| drop(events.send(Event::Key(key))));
+        if !listening {
+            self.key_capture = None;
+            self.status.notice = Some(platform::CANNOT_LISTEN.into());
+            return;
+        }
+        // The UI owns the capture state. The worker only receives the resulting Key events and
+        // never arms a second, competing capture session.
+        keys::begin_capture();
         self.send(Event::CaptureKey(true));
     }
 
     pub fn cancel_key_capture(&mut self) {
         if self.key_capture.take().is_some() {
+            keys::end_capture();
             self.send(Event::CaptureKey(false));
         }
     }
@@ -326,9 +382,12 @@ impl Core {
         match chosen {
             Some(key) => {
                 self.key_capture = None;
+                keys::end_capture();
                 self.change(|prefs| prefs.key = key);
             }
-            None => self.key_capture = Some(capture),
+            None => {
+                self.key_capture = Some(capture);
+            }
         }
     }
 
@@ -369,7 +428,11 @@ impl Core {
             let _ = std::fs::create_dir_all(crate::prefs::data_dir());
             let _ = std::fs::write(history::path(), "");
         }
-        let opened = if reveal { tx.reveal_path(history::path()) } else { tx.open_path(history::path()) };
+        let opened = if reveal {
+            tx.reveal_path(history::path())
+        } else {
+            tx.open_path(history::path())
+        };
         if let Err(error) = opened {
             self.history_error = Some(format!("Could not open transcript history. {error:?}"));
         }

@@ -22,7 +22,7 @@ None of the builds are signed by Apple, Microsoft, or Google Play. On a Mac, ope
 - Turn on Live input in General to have the words typed into your app as you speak. Blah corrects them in place as it hears more, and Escape takes them back. If you click, press another key, or switch apps while you speak, Blah leaves the words where they are and puts the whole transcript on the clipboard.
 - Click the menu bar icon to paste the last transcription, open Settings, or quit.
 - Choose how Blah shows it is listening in General. Bars is a small dark pill whose bars jump with your voice, breathe while Blah works, and turn red-orange for a problem. Notch grows the MacBook notch downward, in black, with one word for the current state and colors for it: violet while listening, blue while transcribing, green when pasting, and red-orange for a problem.
-- In General, click your dictation key and press a replacement. Letters, numbers, and standalone modifiers work too.
+- In General, click your dictation key and press a replacement. Letters, numbers, standalone modifiers, and combinations such as Ctrl+F9 work too.
 - Arrange microphones by priority. Blah uses the first available one, remembers disconnected microphones, and adds new ones at the bottom.
 - Add word or phrase corrections in Replacements, with Match case and Whole words options for each rule. Rules run from top to bottom on every transcript.
 - Browse, search, and copy previous dictations in Transcript History.
@@ -42,7 +42,7 @@ Blah works the same way, with these differences:
 - Blah cannot paste into a window that runs as administrator. The transcript stays on the clipboard.
 - With Live input on, the dictation key is Blah's alone, even if it is Ctrl or Shift. Otherwise the typed words would count as shortcuts.
 - The Notch style hangs from the top center of the display. Bars and Drop are drawn without the glass material behind them.
-- The recording sounds are Windows' own: Speech On, Speech Off, Speech Sleep, and Ding.
+- The recording sounds are Windows' own: Speech On, Speech Off, Speech Sleep, and Ding. Enable the key-sounds checkbox in Keyboard to hear the start and stop cues; choose the sounds and volume in Recording sounds.
 - Settings, history, and models are in `%APPDATA%\Blah`.
 
 ## Models

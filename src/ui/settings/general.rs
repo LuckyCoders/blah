@@ -56,7 +56,7 @@ fn keyboard(app: &App, k: &Kit) -> El {
     let busy = core.status.busy;
     let recorder = match &core.key_capture {
         Some(capture) => {
-            let prompt = capture.candidate.as_ref().map_or("Press a key…".to_owned(), |key| format!("Release {key}…"));
+            let prompt = capture.candidate.as_ref().map_or("Press a key or combination…".to_owned(), |key| format!("Release {key}…"));
             let cancel = Button::new("Cancel").on_press(|app: &mut App| app.core.cancel_key_capture());
             let controls = row().gap(10.0).center_y().child(text(prompt).font(k.ty.ui).color(k.c.text_muted)).child(cancel.build(k));
             let message = capture.message.as_ref().map(|message| caption(k, message).px(14.0).pb(10.0));
@@ -65,7 +65,7 @@ fn keyboard(app: &App, k: &Kit) -> El {
         None => {
             let record = Button::new(key.label.clone()).help("Record a dictation key").disabled(busy).on_press(|app: &mut App| app.core.begin_key_capture());
             let standard = DictationKey::standard();
-            let reset = (key.code != standard.code).then(|| {
+            let reset = (key.code_list() != standard.code_list()).then(|| {
                 let reset = IconButton::new(&RESET).label(format!("Reset dictation key to {}", standard.label)).help(format!("Reset to {}", standard.label));
                 reset.disabled(busy).on_press(|app: &mut App| app.core.reset_key()).build(k)
             });
@@ -76,11 +76,23 @@ fn keyboard(app: &App, k: &Kit) -> El {
     // Only the Globe key needs a system setting changed, and only a Mac has one.
     let mac = cfg!(target_os = "macos");
     let settings = mac.then(|| cell(Button::new("Open Keyboard Settings…").on_press(|app: &mut App| app.core.open_system_settings(KEYBOARD)).build(k)));
-    let footer = match mac && key.code == DictationKey::standard().code {
+    let footer = match mac && key.code_list() == DictationKey::standard().code_list() {
         true => "Set Press Globe key to Do Nothing in macOS Keyboard settings.".to_owned(),
-        false => format!("{} is reserved for dictation when pressed on its own.", key.label),
+        false => format!("{} is reserved for dictation while its full binding is held.", key.label),
     };
-    section(k, "Keyboard", [recorder].into_iter().chain(settings), &footer)
+    let sounds = Checkbox::new(core.prefs.key_sounds)
+        .label("Play a sound on dictation key press and release")
+        .disabled(busy)
+        .on_toggle(|app: &mut App| {
+            app.core.change(|prefs| {
+                prefs.key_sounds = !prefs.key_sounds;
+                if prefs.key_sounds && prefs.start_sound == Sound::Off && prefs.stop_sound == Sound::Off {
+                    prefs.start_sound = Sound::Pop;
+                    prefs.stop_sound = Sound::Tink;
+                }
+            });
+        });
+    section(k, "Keyboard", [recorder].into_iter().chain(settings).chain([line(k, "Key sounds", sounds.build(k))]), &footer)
 }
 
 fn live(app: &App, k: &Kit) -> El {
