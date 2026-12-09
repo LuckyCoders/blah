@@ -58,6 +58,8 @@ fn main() {
     if headless {
         return app.run();
     }
+    #[cfg(windows)]
+    platform::prepare();
 
     // Settings opens by itself only while something is left to set up.
     let ready = Permissions::read().all() && !models::installed().is_empty();
