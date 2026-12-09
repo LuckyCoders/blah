@@ -99,6 +99,8 @@ fn main() {
     }
     app.run();
     let _ = events.send(Event::Quit);
+    #[cfg(windows)]
+    platform::shutdown();
 }
 
 /// Command-Q quits from the settings window, as the old app menu did.

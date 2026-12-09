@@ -139,6 +139,9 @@ pub fn is_listening() -> bool {
 
 pub fn set_binding(key: &DictationKey) {
     let mut tap = tap();
+    if tap.binding == key.code_list() {
+        return;
+    }
     tap.binding = key.code_list();
     if tap.binding.is_empty() {
         tap.binding.push(platform::DEFAULT_KEY.0);
@@ -229,6 +232,9 @@ impl Tap {
             let mut candidate = None;
             {
                 let draft = self.capture.as_mut().expect("capture was checked above");
+                if repeat || down == draft.down.contains(&code) {
+                    return false;
+                }
                 if down {
                     if !repeat && !draft.codes.contains(&code) {
                         draft.codes.push(code);
@@ -281,6 +287,9 @@ impl Tap {
             }
         }
         let bound = self.binding.iter().any(|&key| key == code);
+        if repeat || down == self.down_keys.contains(&code) {
+            return if bound { self.passes_through } else { true };
+        }
         if !repeat {
             if down {
                 if !self.down_keys.contains(&code) {
@@ -434,7 +443,10 @@ mod tests {
             )
         };
         assert!(!send(CTRL, true));
+        assert!(!send(CTRL, true));
         assert!(!send(F9, true));
+        assert!(!send(F9, true));
+        assert!(!send(F9, false));
         assert!(!send(F9, false));
         assert!(!send(CTRL, false));
         assert_eq!(*heard.lock().unwrap(), ["press", "release"]);
