@@ -28,7 +28,9 @@ use rune::{AppSpec, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec
 fn main() {
     // Rune's tooling flags render the window without a display. Nothing may listen, record, or
     // touch the menu bar then.
-    let headless = std::env::args().skip(1).any(|argument| argument.starts_with("--"));
+    let headless = std::env::args()
+        .skip(1)
+        .any(|argument| argument.starts_with("--"));
     // Opening Blah again on Windows starts a second copy. It hands over to the first, which
     // shows Settings, so two copies never listen for the key at once.
     #[cfg(windows)]
@@ -42,7 +44,12 @@ fn main() {
         min_size: Some(ui::settings::MIN_SIZE),
         scenes: ui::SCENES,
         on_key: Some(on_key),
-        ..AppSpec::new("Blah Settings", ui::settings::SIZE, App::new, ui::settings::view)
+        ..AppSpec::new(
+            "Blah Settings",
+            ui::settings::SIZE,
+            App::new,
+            ui::settings::view,
+        )
     })
     .chrome(ui::settings::CHROME)
     .accessory()
@@ -50,6 +57,7 @@ fn main() {
     .keep_running()
     .release_gpu_when_closed()
     .on_focus(ui::on_focus)
+    .on_key_capture(capture_key)
     .on_reopen(|app, _, _| {
         app.core.show_settings();
         true
@@ -59,7 +67,12 @@ fn main() {
         return app.run();
     }
     #[cfg(windows)]
-    platform::prepare();
+    {
+        app = app
+            .on_window(platform::install_settings_input)
+            .on_window_released(platform::remove_settings_input);
+        platform::prepare();
+    }
 
     // Settings opens by itself only while something is left to set up.
     let ready = Permissions::read().all() && !models::installed().is_empty();
@@ -84,16 +97,43 @@ fn main() {
         TrayItem::action("quit", "Quit Blah"),
     ];
     let (tray_events, tray_handle) = (events.clone(), handle.clone());
-    let tray = Tray::new(TraySpec::new("com.dk.blah", "Blah", menu_bar_icon()).tooltip("Blah").menu(menu), move |event| match event {
-        TrayEvent::Menu(item) => match item.as_str() {
-            // The app in front when the menu opened is where the transcript goes.
-            "paste" => drop(tray_events.send(Event::PasteLast(platform::frontmost_app()))),
-            "settings" => tray_handle.update(|app, _| app.core.show_settings()),
-            "quit" => tray_handle.quit(),
+    #[cfg(windows)]
+    let last_tray_click = std::sync::Mutex::new(None::<std::time::Instant>);
+    let tray = Tray::new(
+        TraySpec::new("com.dk.blah", "Blah", menu_bar_icon())
+            .tooltip("Blah")
+            .menu(menu),
+        move |event| match event {
+            #[cfg(windows)]
+            TrayEvent::Activate { .. } => {
+                let mut previous = last_tray_click
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now = std::time::Instant::now();
+                // Rune delivers each left-button release as Activate. Pair releases within
+                // Windows' double-click interval, leaving single clicks alone.
+                let interval = std::time::Duration::from_millis(unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime()
+                } as u64);
+                if previous
+                    .take()
+                    .is_some_and(|at| now.duration_since(at) <= interval)
+                {
+                    tray_handle.update(|app, _| app.core.toggle_settings());
+                } else {
+                    *previous = Some(now);
+                }
+            }
+            TrayEvent::Menu(item) => match item.as_str() {
+                // The app in front when the menu opened is where the transcript goes.
+                "paste" => drop(tray_events.send(Event::PasteLast(platform::frontmost_app()))),
+                "settings" => tray_handle.update(|app, _| app.core.show_settings()),
+                "quit" => tray_handle.quit(),
+                _ => {}
+            },
             _ => {}
         },
-        _ => {}
-    });
+    );
     if let Err(error) = &tray {
         eprintln!("Blah could not add its menu bar icon: {error}");
     }
@@ -110,6 +150,96 @@ fn on_key(_: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     false
+}
+
+/// Keys being assigned belong to the recorder, before Space/Enter can activate the focused
+/// settings button. The Windows poller may observe input that bypasses the low-level hook.
+fn capture_key(app: &mut App, event: &KeyEvent, _: &mut Tx) -> bool {
+    if app.core.key_capture.is_none() {
+        return false;
+    }
+    if event.key == Key::Escape {
+        app.core.cancel_key_capture();
+    }
+    true
+}
+
+#[cfg(test)]
+mod capture_ui_tests {
+    use super::*;
+    use crate::app::KeyCapture;
+    use rune::{Cx, El, Env, Mods};
+    use rune_kit::{Button, Kit};
+
+    fn capturing_app() -> App {
+        let mut app = App::new();
+        app.core.key_capture = Some(KeyCapture {
+            session: 42,
+            ..KeyCapture::default()
+        });
+        app.core.status.notice = None;
+        app
+    }
+
+    fn cancel_button(_: &App, _: &mut Cx<App>) -> El {
+        Button::new("Cancel")
+            .on_press(|app: &mut App| {
+                app.core.status.notice = Some("Button activated".into());
+                app.core.cancel_key_capture();
+            })
+            .build(&Kit::neutral(false))
+            .key("cancel")
+    }
+
+    #[test]
+    fn assigning_space_or_enter_does_not_activate_the_focused_cancel_button() {
+        let size = (240.0, 100.0);
+        let mut runtime = rune::App::new(AppSpec::new(
+            "Capture test",
+            size,
+            capturing_app,
+            cancel_button,
+        ))
+        .on_key_capture(capture_key)
+        .headless_runtime(size, Env::new(false, 1.0));
+        runtime.frame(0.0);
+        runtime.update(|_, tx| tx.focus("cancel", true));
+        runtime.frame(0.0);
+        for (key, mods) in [
+            (Key::Text(" ".into()), Mods::default()),
+            (
+                Key::Text(" ".into()),
+                Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+            ),
+            (Key::Enter, Mods::default()),
+            (Key::Tab, Mods::default()),
+        ] {
+            runtime.key(KeyEvent { key, mods });
+            runtime.frame(0.0);
+            assert!(runtime.state.core.key_capture.is_some());
+            assert!(runtime.state.core.status.notice.is_none());
+        }
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(0.0);
+        assert!(runtime.state.core.key_capture.is_none());
+        assert!(runtime.state.core.status.notice.is_none());
+        // Ordinary keyboard activation still works after capture has ended.
+        runtime.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        runtime.frame(0.0);
+        assert_eq!(
+            runtime.state.core.status.notice.as_deref(),
+            Some("Button activated")
+        );
+    }
 }
 
 /// A face speaking sound waves, 22 by 18 points, drawn at twice that for sharp displays.
@@ -141,7 +271,10 @@ fn menu_bar_icon() -> TrayIcon {
         let mut hits = 0;
         for sample in 0..SAMPLES * SAMPLES {
             let offset = |step: u32| (step as f32 + 0.5) / SAMPLES as f32;
-            let (x, y) = ((column as f32 + offset(sample % SAMPLES)) / SCALE, (row as f32 + offset(sample / SAMPLES)) / SCALE);
+            let (x, y) = (
+                (column as f32 + offset(sample % SAMPLES)) / SCALE,
+                (row as f32 + offset(sample / SAMPLES)) / SCALE,
+            );
             hits += covered(x, y) as u32;
         }
         let [red, green, blue] = platform::TRAY_COLOR;

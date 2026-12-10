@@ -7,14 +7,15 @@ use crate::keys::{self, Stroke};
 use crate::prefs::Sound;
 use crate::ui::indicator::Screen;
 use rune::{DisplayTarget, NativeDisplayId};
+use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::sync_channel;
-use std::sync::{LazyLock, Mutex};
+use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{GlobalFree, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     DeleteEnhMetaFile, GetEnhMetaFileBits, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromPoint, SetEnhMetaFileBits,
@@ -31,17 +32,20 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyNameTextW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MapVirtualKeyW, SendInput, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LCONTROL,
+    GetAsyncKeyState, GetKeyNameTextW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX,
+    MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, SendInput, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LCONTROL,
     VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
     VK_V,
 };
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
-    WM_XBUTTONDOWN,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageExtraInfo,
+    GetMessageW, GetWindowThreadProcessId, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CHAR,
+    WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT,
+    WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 pub const ESCAPE: u16 = VK_ESCAPE;
@@ -104,8 +108,7 @@ pub fn frontmost_app() -> Option<i32> {
 }
 
 fn async_is_down(key: u16) -> bool {
-    // SAFETY: this is queried outside the low-level hook callback, where the asynchronous state
-    // is current and suitable for deciding whether a paste target still has a modifier held.
+    // SAFETY: reads a key state. Never used to infer the current hook event's own transition.
     unsafe { GetAsyncKeyState(key.into()) < 0 }
 }
 
@@ -115,10 +118,42 @@ fn async_is_down(key: u16) -> bool {
 /// Keep that loop independent from Rune: Rune's UI loop does not guarantee dispatching every
 /// low-level input message while it is rendering or handling a settings action.
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
-static HOOK_JOIN: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-static CAPTURE_POLL_STOP: AtomicBool = AtomicBool::new(false);
-static CAPTURE_POLL_JOIN: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static HOOK_WORKER: Mutex<Option<HookWorker>> = Mutex::new(None);
+const REFRESH_HOOK: u32 = WM_APP + 17;
+
+struct HookWorker {
+    commands: Sender<HookCommand>,
+    hook: JoinHandle<()>,
+    capture: JoinHandle<()>,
+    poll: JoinHandle<()>,
+    poll_stop: Arc<AtomicBool>,
+}
+
+enum HookCommand {
+    Refresh(SyncSender<bool>),
+    #[cfg(test)]
+    RemoveKeyboard(SyncSender<bool>),
+}
+
+struct CaptureInput {
+    session: usize,
+    stroke: Stroke,
+    scan: u32,
+    extended: bool,
+    #[cfg(debug_assertions)]
+    polled: bool,
+}
+
+thread_local! {
+    static CAPTURE_INPUT: RefCell<Option<Sender<CaptureInput>>> = const { RefCell::new(None) };
+}
 static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// Identifies Blah's own typing, including modifier replay, before injected-release recovery.
+const INPUT_MARKER: usize = 0x424c4148;
+static MODIFIER_ROUTING: Mutex<ModifierRouting> = Mutex::new(ModifierRouting {
+    deferred: Vec::new(),
+    forwarded: Vec::new(),
+});
 /// State tracked from hook events. `GetAsyncKeyState` is not reliable inside a low-level hook
 /// callback because Windows updates the asynchronous state after the callback returns.
 static KEY_DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
@@ -127,6 +162,86 @@ fn clear_key_state() {
     for key in &KEY_DOWN {
         key.store(false, Ordering::Relaxed);
     }
+}
+
+/// Modifiers in a live binding wait until another key tells us whether this is dictation or
+/// an ordinary shortcut. Replaying a shortcut includes its final key so it cannot overtake Ctrl.
+#[derive(Default)]
+struct ModifierRouting {
+    deferred: Vec<u16>,
+    forwarded: Vec<u16>,
+}
+
+#[derive(Debug, PartialEq)]
+enum KeyRoute {
+    Pass,
+    Suppress,
+    Replay(Vec<u16>),
+}
+
+impl ModifierRouting {
+    fn route(
+        &mut self,
+        code: u16,
+        down: bool,
+        passes: bool,
+        bound: bool,
+        live: bool,
+        capturing: bool,
+    ) -> KeyRoute {
+        let modifier = MODIFIERS.contains(&code);
+        if capturing {
+            self.deferred.clear();
+            // A modifier pressed before capture must still get its matching release.
+            if !down && self.forwarded.contains(&code) {
+                self.forwarded.retain(|&key| key != code);
+                return KeyRoute::Pass;
+            }
+            return KeyRoute::Suppress;
+        }
+        if !down && modifier {
+            if self.forwarded.contains(&code) {
+                self.forwarded.retain(|&key| key != code);
+                return KeyRoute::Pass;
+            }
+            if self.deferred.contains(&code) {
+                self.deferred.retain(|&key| key != code);
+                return KeyRoute::Suppress;
+            }
+        }
+        if down && modifier && bound && live && !self.forwarded.contains(&code) {
+            if !self.deferred.contains(&code) {
+                self.deferred.push(code);
+            }
+            return KeyRoute::Suppress;
+        }
+        if down && passes && !self.deferred.is_empty() {
+            let mut replay = std::mem::take(&mut self.deferred);
+            self.forwarded.extend(replay.iter().copied());
+            if modifier && !self.forwarded.contains(&code) {
+                self.forwarded.push(code);
+            }
+            replay.push(code);
+            return KeyRoute::Replay(replay);
+        }
+        if passes || (modifier && !live) {
+            if down && modifier && !self.forwarded.contains(&code) {
+                self.forwarded.push(code);
+            }
+            KeyRoute::Pass
+        } else {
+            KeyRoute::Suppress
+        }
+    }
+}
+
+fn accepts_key(event: &KBDLLHOOKSTRUCT) -> bool {
+    // Remappers (including Copilot customizations) generate injected presses as well as
+    // releases. Only Blah's tagged input is synthetic from our point of view.
+    let own_input = event.flags & LLKHF_INJECTED != 0 && event.dwExtraInfo == INPUT_MARKER;
+    // AltGr's extra Left Ctrl has a distinctive scan code; it is not a physical chord key.
+    let altgr_control = event.vkCode == VK_LCONTROL as u32 && event.scanCode == 0x21d;
+    !own_input && !altgr_control
 }
 
 fn remember_key(key: u16, down: bool) -> bool {
@@ -143,85 +258,419 @@ fn modifier_held_except(key: u16) -> bool {
         .any(|&other| KEY_DOWN[other as usize].load(Ordering::Relaxed))
 }
 
+thread_local! {
+    /// Native events used while the test editor has focus, balanced if the window loses focus.
+    static WINDOW_KEYS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    /// TranslateMessage can queue a character before the key-down is suppressed below.
+    static WINDOW_TEXT_KEYS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The focused settings window also receives ordered Win32 key messages. On systems where the
+/// global hook misses input to Blah itself, these messages still drive the same binding machine.
+pub fn install_settings_input(window: &rune::WindowHandle) {
+    let _ = window.with_raw_handle(|handle| {
+        if let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw() {
+            // SAFETY: Rune calls this on the owning UI thread while this HWND is alive.
+            if unsafe {
+                SetWindowSubclass(
+                    handle.hwnd.get() as HWND,
+                    Some(settings_input),
+                    INPUT_MARKER,
+                    0,
+                )
+            } == 0
+            {
+                eprintln!("Blah could not listen for keys in its test editor.");
+            }
+        }
+    });
+}
+
+pub fn remove_settings_input(window: &rune::WindowHandle) {
+    release_window_keys();
+    let _ = window.with_raw_handle(|handle| {
+        if let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw() {
+            // SAFETY: paired with installation, on the same UI thread before HWND teardown.
+            unsafe {
+                RemoveWindowSubclass(
+                    handle.hwnd.get() as HWND,
+                    Some(settings_input),
+                    INPUT_MARKER,
+                )
+            };
+        }
+    });
+}
+
+fn release_window_keys() {
+    WINDOW_TEXT_KEYS.with(|keys| keys.borrow_mut().clear());
+    let held = WINDOW_KEYS.with(|keys| std::mem::take(&mut *keys.borrow_mut()));
+    for code in held {
+        remember_key(code, false);
+        let passes = keys::stroke(
+            Stroke {
+                code,
+                down: false,
+                repeat: false,
+                modified: false,
+                at: STARTED.elapsed().as_secs_f64(),
+            },
+            String::new,
+        );
+        let _ = MODIFIER_ROUTING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .route(code, false, passes, false, false, false);
+    }
+}
+
+fn window_key(code: u16, scan: u32, extended: bool) -> u16 {
+    match code {
+        VK_CONTROL => {
+            if extended {
+                VK_RCONTROL
+            } else {
+                VK_LCONTROL
+            }
+        }
+        VK_MENU => {
+            if extended {
+                VK_RMENU
+            } else {
+                VK_LMENU
+            }
+        }
+        // SAFETY: translates a scan code without changing keyboard state.
+        VK_SHIFT => unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) as u16 },
+        _ => code,
+    }
+}
+
+/// The hook can already have observed Right Alt before the window receives AltGr's
+/// compatibility Left Ctrl. Feeding that delayed alias into the binding machine would
+/// block the partial chord or cancel an active Hold. Keep its release available to balance
+/// a Ctrl press that reached the window before Right Alt was known.
+pub(crate) fn accepts_window_key(code: u16, down: bool, right_alt_down: bool) -> bool {
+    !(code == VK_LCONTROL && down && right_alt_down)
+}
+
+unsafe extern "system" fn settings_input(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if message == WM_KILLFOCUS {
+        release_window_keys();
+    }
+    if matches!(message, WM_CHAR | WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR)
+        && crate::app::DICTATION_TEST_FOCUSED.load(Ordering::Acquire)
+        // SAFETY: reads metadata belonging to the current native message.
+        && unsafe { GetMessageExtraInfo() } as usize != INPUT_MARKER
+    {
+        let scan = ((lparam as u32 >> 16) & 0xff)
+            | if lparam as u32 & (1 << 24) != 0 {
+                0xe000
+            } else {
+                0
+            };
+        // SAFETY: maps this character message's physical scan code to its virtual key.
+        let code = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) as u16 };
+        if WINDOW_TEXT_KEYS.with(|keys| keys.borrow().contains(&code)) {
+            return 0;
+        }
+    }
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
+        && keys::is_listening() && !keys::is_capturing()
+        // SAFETY: reads the marker belonging to the message currently being dispatched.
+        && unsafe { GetMessageExtraInfo() } as usize != INPUT_MARKER
+    {
+        let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let scan = (lparam as u32 >> 16) & 0xff;
+        let extended = lparam as u32 & (1 << 24) != 0;
+        let code = window_key(wparam as u16, scan, extended);
+        let held = WINDOW_KEYS.with(|keys| keys.borrow().contains(&code));
+        if crate::app::DICTATION_TEST_FOCUSED.load(Ordering::Acquire) || (!down && held) {
+            let altgr =
+                KEY_DOWN[VK_RMENU as usize].load(Ordering::Relaxed) || async_is_down(VK_RMENU);
+            if !accepts_window_key(code, down, altgr) {
+                #[cfg(debug_assertions)]
+                eprintln!("dictation-test: ignored AltGr compatibility Ctrl");
+                // Rune still needs the original native AltGr sequence for ordinary typing.
+                return unsafe { DefSubclassProc(window, message, wparam, lparam) };
+            }
+            WINDOW_KEYS.with(|keys| {
+                let mut keys = keys.borrow_mut();
+                if down && !held {
+                    keys.push(code);
+                }
+                if !down {
+                    keys.retain(|&key| key != code);
+                }
+            });
+            let repeat = remember_key(code, down) || (down && lparam as u32 & (1 << 30) != 0);
+            let bound = keys::binding_contains(code);
+            #[cfg(debug_assertions)]
+            if bound || MODIFIERS.contains(&code) {
+                eprintln!(
+                    "dictation-test: window code={code} down={down} repeat={repeat} modified={} modifiers={:?}",
+                    modifier_held_except(code),
+                    MODIFIERS
+                        .iter()
+                        .filter(|&&key| KEY_DOWN[key as usize].load(Ordering::Relaxed))
+                        .collect::<Vec<_>>()
+                );
+            }
+            let passes = keys::stroke(
+                Stroke {
+                    code,
+                    down,
+                    repeat,
+                    modified: modifier_held_except(code),
+                    at: STARTED.elapsed().as_secs_f64(),
+                },
+                String::new,
+            );
+            let live = keys::TYPES_WHILE_HELD.load(Ordering::Relaxed);
+            let route = MODIFIER_ROUTING
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .route(code, down, passes, bound, live, false);
+            // A window message arrives after Windows has set async state. A deferred modifier
+            // must be released there too, so live corrections cannot become Alt/Ctrl shortcuts.
+            // Its physical state remains in KEY_DOWN, and ordinary shortcuts replay it below.
+            if route == KeyRoute::Suppress
+                && down
+                && !repeat
+                && bound
+                && live
+                && MODIFIERS.contains(&code)
+            {
+                send(&[key(code, 0, KEYEVENTF_KEYUP)]);
+            }
+            let passes = route_passes(route, code, scan, extended);
+            if down {
+                WINDOW_TEXT_KEYS.with(|keys| {
+                    let mut keys = keys.borrow_mut();
+                    keys.retain(|&key| key != code);
+                    if !passes {
+                        keys.push(code);
+                    }
+                });
+            }
+            if !passes {
+                return 0;
+            }
+        }
+    }
+    // SAFETY: forwards the original message through the remaining subclass chain.
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
+fn route_passes(route: KeyRoute, code: u16, scan: u32, extended: bool) -> bool {
+    match route {
+        KeyRoute::Pass => true,
+        KeyRoute::Suppress => false,
+        KeyRoute::Replay(codes) => {
+            let mut input: Vec<_> = codes[..codes.len() - 1]
+                .iter()
+                .map(|&code| key(code, 0, 0))
+                .collect();
+            input.push(key(
+                code,
+                scan as u16,
+                if extended { KEYEVENTF_EXTENDEDKEY } else { 0 },
+            ));
+            send(&input);
+            false
+        }
+    }
+}
+
 /// Installs the hooks on a dedicated thread with its own message pump. Must be called before
 /// the dictation worker starts, so the capture button can rely on a ready listener immediately.
 pub fn prepare() -> bool {
-    if HOOK_THREAD.load(Ordering::Acquire) != 0 {
+    let mut worker = HOOK_WORKER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if worker.as_ref().is_some_and(|worker| {
+        !worker.hook.is_finished() && !worker.capture.is_finished() && !worker.poll.is_finished()
+    }) && HOOK_THREAD.load(Ordering::Acquire) != 0
+    {
         return true;
     }
+    if let Some(old) = worker.take() {
+        old.poll_stop.store(true, Ordering::Release);
+        let thread = HOOK_THREAD.load(Ordering::Acquire);
+        if thread != 0 {
+            unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
+        }
+        let _ = old.hook.join();
+        let _ = old.poll.join();
+        let _ = old.capture.join();
+    }
     clear_key_state();
-    let (ready_sender, ready_receiver) = sync_channel(1);
-    let Ok(join) = std::thread::Builder::new()
-        .name("blah-input-hook".into())
+    let (capture_sender, capture_inputs) = channel::<CaptureInput>();
+    let Ok(capture) = std::thread::Builder::new()
+        .name("blah-key-capture".into())
         .spawn(move || {
-            // SAFETY: the thread owns the window, hooks, and message queue until it exits.
-            unsafe {
-                let mut message: MSG = zeroed();
-                PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
-                let module = GetModuleHandleW(null());
-                let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), module, 0);
-                if keyboard.is_null() {
-                    let _ = ready_sender.send(false);
-                    return;
+            for input in capture_inputs {
+                if keys::capture_session() != Some(input.session) {
+                    continue;
                 }
-                // Clicks are only counted, so dictation still works if this optional hook is refused.
-                let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), module, 0);
-                HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Release);
-                let _ = ready_sender.send(true);
-                while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {}
-                UnhookWindowsHookEx(keyboard);
-                if !mouse.is_null() {
-                    UnhookWindowsHookEx(mouse);
-                }
-                HOOK_THREAD.store(0, Ordering::Release);
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "binding-capture: {} session={} code={} down={}",
+                    if input.polled { "poll" } else { "hook" },
+                    input.session,
+                    input.stroke.code,
+                    input.stroke.down
+                );
+                // Naming a key may call into Windows. It must never delay the low-level hook.
+                let name = label_parts(input.stroke.code, input.scan, input.extended);
+                keys::captured_stroke(input.session, input.stroke, name);
             }
         })
     else {
         return false;
     };
-    let installed = ready_receiver.recv().unwrap_or(false);
-    if installed {
-        *HOOK_JOIN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(join);
-        start_capture_poller();
+    let (commands, commands_inbox) = channel();
+    let poll_stop = Arc::new(AtomicBool::new(false));
+    let poll_stopped = poll_stop.clone();
+    let poll_sender = capture_sender.clone();
+    let Ok(poll) = std::thread::Builder::new()
+        .name("blah-capture-poll".into())
+        .spawn(move || capture_poller(poll_sender, &poll_stopped))
+    else {
+        drop(capture_sender);
+        let _ = capture.join();
+        return false;
+    };
+    let (ready_sender, ready_receiver) = sync_channel(1);
+    let Ok(hook) = std::thread::Builder::new()
+        .name("blah-input-hook".into())
+        .spawn(move || {
+            CAPTURE_INPUT.with(|sender| *sender.borrow_mut() = Some(capture_sender));
+            // SAFETY: this thread owns its hooks and message queue until it exits.
+            unsafe {
+                let mut message: MSG = zeroed();
+                PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
+                let module = GetModuleHandleW(null());
+                let mut keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), module, 0);
+                if keyboard.is_null() {
+                    let _ = ready_sender.send(false);
+                    return;
+                }
+                let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), module, 0);
+                HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Release);
+                let _ = ready_sender.send(true);
+                while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+                    if message.message == REFRESH_HOOK {
+                        for command in commands_inbox.try_iter() {
+                            match command {
+                                HookCommand::Refresh(reply) => {
+                                    if !keyboard.is_null() {
+                                        UnhookWindowsHookEx(keyboard);
+                                    }
+                                    keyboard =
+                                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), module, 0);
+                                    clear_key_state();
+                                    let _ = reply.send(!keyboard.is_null());
+                                }
+                                #[cfg(test)]
+                                HookCommand::RemoveKeyboard(reply) => {
+                                    if !keyboard.is_null() {
+                                        UnhookWindowsHookEx(keyboard);
+                                    }
+                                    keyboard = null_mut();
+                                    let _ = reply.send(true);
+                                }
+                            }
+                        }
+                    } else {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+                if !keyboard.is_null() {
+                    UnhookWindowsHookEx(keyboard);
+                }
+                if !mouse.is_null() {
+                    UnhookWindowsHookEx(mouse);
+                }
+
+                HOOK_THREAD.store(0, Ordering::Release);
+            }
+        })
+    else {
+        poll_stop.store(true, Ordering::Release);
+        let _ = poll.join();
+        let _ = capture.join();
+        return false;
+    };
+    if ready_receiver.recv().unwrap_or(false) {
+        *worker = Some(HookWorker {
+            commands,
+            hook,
+            capture,
+            poll,
+            poll_stop,
+        });
+        true
     } else {
-        let _ = join.join();
+        poll_stop.store(true, Ordering::Release);
+        let _ = hook.join();
+        let _ = poll.join();
+        let _ = capture.join();
+        false
     }
-    installed
 }
 
-/// Starts forwarding events. The actual hook is already owned by the dedicated input thread.
+/// Reinstall even when the thread is alive: Windows silently removes timed-out hooks, and
+/// remappers may have installed newer hooks. Each capture starts with a fresh acknowledged hook.
 pub fn listen() -> bool {
-    let ready = HOOK_THREAD.load(Ordering::Acquire) != 0;
-    ready
+    if !prepare() {
+        return false;
+    }
+    let worker = HOOK_WORKER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(worker) = worker.as_ref() else {
+        return false;
+    };
+    let (reply, ready) = sync_channel(1);
+    if worker.commands.send(HookCommand::Refresh(reply)).is_err() {
+        return false;
+    }
+    let thread = HOOK_THREAD.load(Ordering::Acquire);
+    // SAFETY: the installing thread created its message queue before reporting readiness.
+    if thread == 0 || unsafe { PostThreadMessageW(thread, REFRESH_HOOK, 0, 0) } == 0 {
+        return false;
+    }
+    ready.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
 }
 
 pub fn unlisten() {
     clear_key_state();
 }
 
-/// Removes the hooks after Rune's event loop has stopped.
 pub fn shutdown() {
-    let thread = HOOK_THREAD.load(Ordering::Acquire);
-    if thread != 0 {
-        // SAFETY: posts WM_QUIT to the message queue created by the hook thread.
-        unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
-    }
-    if let Some(join) = HOOK_JOIN
+    let worker = HOOK_WORKER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    {
-        let _ = join.join();
-    }
-    CAPTURE_POLL_STOP.store(true, Ordering::Release);
-    if let Some(join) = CAPTURE_POLL_JOIN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    {
-        let _ = join.join();
+        .take();
+    if let Some(worker) = worker {
+        worker.poll_stop.store(true, Ordering::Release);
+        let thread = HOOK_THREAD.load(Ordering::Acquire);
+        if thread != 0 {
+            // SAFETY: posts to the hook's existing queue, which drains and unhooks on exit.
+            unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
+        }
+        let _ = worker.hook.join();
+        let _ = worker.poll.join();
+        let _ = worker.capture.join();
     }
     clear_key_state();
 }
@@ -232,47 +681,79 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
         let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let key = event.vkCode as u16;
         let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        // Keys that Blah sends itself, the Ctrl-V of a paste, are not the person's. Some
-        // keyboard remappers and firmware, however, emit a physical key-down followed by an
-        // injected key-up. If that key is a configured binding that we already tracked down,
-        // accepting the release is necessary to recover the state machine instead of leaving the
-        // microphone permanently active.
-        let injected_release = event.flags & LLKHF_INJECTED != 0
-            && !down
-            && keys::binding_contains(key)
-            && KEY_DOWN
-                .get(key as usize)
-                .is_some_and(|state| state.load(Ordering::Relaxed));
-        if event.flags & LLKHF_INJECTED == 0 || injected_release {
-            let listening = keys::is_listening();
-            let capturing = keys::is_capturing();
-            if listening && capturing {
-                // Capture is read by the independent GetAsyncKeyState poller. The hook only
-                // suppresses the key, so callback delivery cannot race TAP's mutex. Suppress
-                // modifiers as well: Alt/Ctrl/Win must not affect the foreground app while a
-                // new chord is being recorded.
-                return 1;
-            }
-            if listening {
+        // Own typing is tagged. Input from Windows, firmware and remappers follows the same
+        // ordered path for capture and dictation, including injected key-downs.
+        let session = keys::capture_session();
+        if accepts_key(event) {
+            if keys::is_listening() {
                 // Track state from the hook's own ordered events. GetAsyncKeyState cannot be used
                 // here: Windows updates the asynchronous state after this callback returns.
                 let stroke = Stroke {
                     code: key,
                     down,
                     repeat: remember_key(key, down),
-                    modified: modifier_held_except(key),
+                    modified: if event.flags & LLKHF_INJECTED != 0 {
+                        // A remapper may have swallowed its physical source modifiers.
+                        MODIFIERS.iter().any(|&other| {
+                            other != key
+                                && !(key == VK_RMENU && other == VK_LCONTROL)
+                                && async_is_down(other)
+                        })
+                    } else {
+                        modifier_held_except(key)
+                    },
                     at: STARTED.elapsed().as_secs_f64(),
                 };
+                if let Some(session) = session {
+                    CAPTURE_INPUT.with(|sender| {
+                        if let Some(sender) = sender.borrow().as_ref() {
+                            let _ = sender.send(CaptureInput {
+                                session,
+                                stroke,
+                                scan: event.scanCode,
+                                extended: event.flags & LLKHF_EXTENDED != 0,
+                                #[cfg(debug_assertions)]
+                                polled: false,
+                            });
+                        }
+                    });
+                    let route = MODIFIER_ROUTING
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .route(key, down, false, false, false, true);
+                    if route != KeyRoute::Pass {
+                        return 1;
+                    }
+                    return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+                }
+                let bound = keys::binding_contains(key);
                 let passes = keys::stroke(stroke, || label(event));
-                // Modifier keys are only observed, so Ctrl and Shift keep working in shortcuts.
-                // With live input the dictation key is kept from Windows even then: text typed while
-                // Ctrl counts as held would be shortcuts, and Backspace would erase words.
-                let binding_modifier = keys::binding_contains(key);
-                if !passes
-                    && (binding_modifier
-                        || !MODIFIERS.contains(&key)
-                        || keys::TYPES_WHILE_HELD.load(Ordering::Relaxed))
-                {
+                let route = MODIFIER_ROUTING
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .route(
+                        key,
+                        down,
+                        passes,
+                        bound,
+                        keys::TYPES_WHILE_HELD.load(Ordering::Relaxed),
+                        false,
+                    );
+                if !route_passes(
+                    route,
+                    key,
+                    event.scanCode,
+                    event.flags & LLKHF_EXTENDED != 0,
+                ) {
+                    return 1;
+                }
+            } else if !down {
+                // Keep releases balanced if monitoring stops with a deferred modifier held.
+                let route = MODIFIER_ROUTING
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .route(key, down, true, false, false, false);
+                if route == KeyRoute::Suppress {
                     return 1;
                 }
             }
@@ -282,68 +763,91 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-fn start_capture_poller() {
-    CAPTURE_POLL_STOP.store(false, Ordering::Release);
-    let Ok(join) = std::thread::Builder::new()
-        .name("blah-capture-poll".into())
-        .spawn(capture_poller)
-    else {
-        return;
-    };
-    *CAPTURE_POLL_JOIN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(join);
+/// Some physical keyboards/remappers do not deliver every transition to our hook. Keep the
+/// original capture-only async-state fallback outside the callback, after Windows updates it.
+/// Polled events use the same session-checked queue as hook events and never start dictation.
+fn capture_poller(sender: Sender<CaptureInput>, stop: &AtomicBool) {
+    let mut poll = CapturePoll::default();
+    while !stop.load(Ordering::Acquire) {
+        let session = keys::capture_session();
+        let edges = poll.sample(session, async_is_down);
+        if let Some(session) = session {
+            for (code, down) in edges {
+                if keys::capture_session() != Some(session) {
+                    break;
+                }
+                // SAFETY: translates a virtual key without changing keyboard state.
+                let scan = unsafe { MapVirtualKeyW(code.into(), MAPVK_VK_TO_VSC_EX) };
+                if sender
+                    .send(CaptureInput {
+                        session,
+                        stroke: Stroke {
+                            code,
+                            down,
+                            repeat: false,
+                            modified: false, // Capture records every component explicitly.
+                            at: STARTED.elapsed().as_secs_f64(),
+                        },
+                        scan: scan & 0xff,
+                        extended: scan & 0xff00 == 0xe000,
+                        #[cfg(debug_assertions)]
+                        polled: true,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(if session.is_some() { 5 } else { 8 }));
+    }
 }
 
-fn capture_poller() {
-    let mut previous = [false; 256];
-    let mut was_capturing = false;
-    while !CAPTURE_POLL_STOP.load(Ordering::Acquire) {
-        let capturing = keys::is_capturing();
-        if !capturing {
-            previous.fill(false);
-            if was_capturing {
-                clear_key_state();
-            }
-            was_capturing = false;
-            std::thread::sleep(Duration::from_millis(8));
-            continue;
+struct CapturePoll {
+    session: Option<usize>,
+    down: [bool; 256],
+}
+
+impl Default for CapturePoll {
+    fn default() -> Self {
+        Self {
+            session: None,
+            down: [false; 256],
         }
-        if !was_capturing {
-            previous.fill(false);
-            clear_key_state();
-            was_capturing = true;
+    }
+}
+
+impl CapturePoll {
+    fn sample(
+        &mut self,
+        session: Option<usize>,
+        mut is_down: impl FnMut(u16) -> bool,
+    ) -> Vec<(u16, bool)> {
+        if self.session != session {
+            self.session = session;
+            self.down.fill(false);
         }
+        let mut edges = Vec::new();
+        if session.is_none() {
+            return edges;
+        }
+        let altgr = is_down(VK_RMENU);
         for code in 1u16..=255 {
-            // GetAsyncKeyState reports the generic aliases (VK_SHIFT/VK_CONTROL/VK_MENU) as
-            // down alongside the physical left/right key. Polling both would turn Ctrl+F9 into
-            // Ctrl+Ctrl+F9. Low-level hook events carry the physical VK_L*/VK_R* code, so the
-            // generic aliases must never become capture candidates.
-            if matches!(code, VK_SHIFT | VK_CONTROL | VK_MENU) {
+            // Exclude mouse buttons and generic modifier aliases, which would duplicate the
+            // left/right virtual keys. VK_CANCEL (Ctrl+Break) is a keyboard key.
+            if !matches!(code, 0x03 | 0x08..=0xfe)
+                || matches!(code, VK_SHIFT | VK_CONTROL | VK_MENU)
+            {
                 continue;
             }
-            // AltGr layouts expose a synthetic Left Ctrl alongside Right Alt.
-            // Record Right Alt once instead of an artificial Ctrl+Alt chord.
-            let down = async_is_down(code) && !(code == VK_LCONTROL && async_is_down(VK_RMENU));
-            if down == previous[code as usize] {
-                continue;
-            }
-            previous[code as usize] = down;
-            let repeat = remember_key(code, down);
-            let modified = modifier_held_except(code);
-            let stroke = Stroke {
-                code,
-                down,
-                repeat,
-                modified,
-                at: STARTED.elapsed().as_secs_f64(),
-            };
-            let _ = keys::stroke(stroke, || label_vk(code));
-            if !keys::is_capturing() {
-                break;
+            // AltGr exposes a synthetic Left Ctrl alongside physical Right Alt.
+            let down = is_down(code) && !(code == VK_LCONTROL && altgr);
+            if down != self.down[code as usize] {
+                self.down[code as usize] = down;
+                edges.push((code, down));
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        edges
     }
 }
 
@@ -370,6 +874,9 @@ fn label(event: &KBDLLHOOKSTRUCT) -> String {
 }
 
 fn label_parts(vk_code: u16, scan_code: u32, is_extended: bool) -> String {
+    if (0x70..=0x87).contains(&vk_code) {
+        return format!("F{}", vk_code - 0x6f);
+    }
     let modifier = match vk_code {
         VK_LSHIFT => Some("Left Shift"),
         VK_RSHIFT => Some("Right Shift"),
@@ -398,11 +905,6 @@ fn label_parts(vk_code: u16, scan_code: u32, is_extended: bool) -> String {
         1.. => String::from_utf16_lossy(&name[..length as usize]),
         _ => format!("Key {vk_code}"),
     }
-}
-
-fn label_vk(vk_code: u16) -> String {
-    let scan_code = unsafe { MapVirtualKeyW(vk_code as u32, 0) };
-    label_parts(vk_code, scan_code, false)
 }
 
 // Pasting
@@ -555,6 +1057,11 @@ pub fn send_paste(_: i32) -> bool {
 /// Types into the window in front: `erase` presses of Backspace, then `text`. False when
 /// Windows refuses, as it does for a window that runs as administrator while Blah does not.
 pub fn type_text(_: i32, erase: usize, text: &str) -> bool {
+    // Binding modifiers are deferred by the hook. If another modifier is still active,
+    // abandon live editing rather than turn a correction into Ctrl-Backspace or a shortcut.
+    if modifiers_held() {
+        return false;
+    }
     let erasing = (0..erase).flat_map(|_| [key(VK_BACK, 0, 0), key(VK_BACK, 0, KEYEVENTF_KEYUP)]);
     // Text goes as its UTF-16 units, which need no key of the person's keyboard layout.
     let typing = text.encode_utf16().flat_map(|unit| {
@@ -574,9 +1081,14 @@ fn key(code: u16, unit: u16, flags: u32) -> INPUT {
             ki: KEYBDINPUT {
                 wVk: code,
                 wScan: unit,
-                dwFlags: flags,
+                dwFlags: flags
+                    | if matches!(code, VK_RCONTROL | VK_RMENU | VK_LWIN | VK_RWIN) {
+                        KEYEVENTF_EXTENDEDKEY
+                    } else {
+                        0
+                    },
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: INPUT_MARKER,
             },
         },
     }
@@ -706,6 +1218,252 @@ pub fn active_screen() -> Option<Screen> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_messages_preserve_left_and_right_modifier_bindings() {
+        assert_eq!(window_key(VK_CONTROL, 0x1d, false), VK_LCONTROL);
+        assert_eq!(window_key(VK_CONTROL, 0x1d, true), VK_RCONTROL);
+        assert_eq!(window_key(VK_MENU, 0x38, false), VK_LMENU);
+        assert_eq!(window_key(VK_MENU, 0x38, true), VK_RMENU);
+        assert_eq!(window_key(VK_SHIFT, 0x2a, false), VK_LSHIFT);
+        assert_eq!(window_key(VK_SHIFT, 0x36, false), VK_RSHIFT);
+        assert_eq!(window_key(0x20, 0x39, false), 0x20);
+    }
+
+    #[test]
+    fn capture_poll_emits_edges_and_resets_between_sessions() {
+        let mut poll = CapturePoll::default();
+        assert!(
+            poll.sample(None, |_| panic!("inactive capture queried keys"))
+                .is_empty()
+        );
+        assert_eq!(
+            poll.sample(Some(1), |code| code == VK_RCONTROL),
+            [(VK_RCONTROL, true)]
+        );
+        assert!(poll.sample(Some(1), |code| code == VK_RCONTROL).is_empty());
+        assert_eq!(poll.sample(Some(1), |_| false), [(VK_RCONTROL, false)]);
+        assert_eq!(
+            poll.sample(Some(1), |code| code == VK_RCONTROL),
+            [(VK_RCONTROL, true)]
+        );
+        // A later session can start before the inactive poll tick, with a key still held.
+        assert_eq!(
+            poll.sample(Some(2), |code| code == VK_RCONTROL),
+            [(VK_RCONTROL, true)]
+        );
+        assert!(
+            poll.sample(None, |_| panic!("inactive capture queried keys"))
+                .is_empty()
+        );
+        assert_eq!(
+            poll.sample(Some(3), |code| code == VK_RCONTROL),
+            [(VK_RCONTROL, true)]
+        );
+    }
+
+    #[test]
+    fn capture_poll_ignores_mouse_and_modifier_aliases_and_altgr_control() {
+        let mut poll = CapturePoll::default();
+        let held = [
+            0x01,
+            0x02,
+            0x04,
+            0x05,
+            0x06,
+            VK_CONTROL,
+            VK_SHIFT,
+            VK_MENU,
+            VK_LCONTROL,
+            VK_RMENU,
+            0x4f,
+        ];
+        assert_eq!(
+            poll.sample(Some(1), |code| held.contains(&code)),
+            [(0x4f, true), (VK_RMENU, true)]
+        );
+        assert_eq!(
+            poll.sample(Some(1), |_| false),
+            [(0x4f, false), (VK_RMENU, false)]
+        );
+        // A real Left Ctrl remains available without AltGr.
+        assert_eq!(
+            poll.sample(Some(1), |code| code == VK_LCONTROL),
+            [(VK_LCONTROL, true)]
+        );
+    }
+
+    #[test]
+    fn listening_reinstalls_a_removed_hook_even_when_its_thread_is_alive() {
+        assert!(prepare());
+        for _ in 0..3 {
+            assert!(listen());
+            let (reply, removed) = sync_channel(1);
+            {
+                let worker = HOOK_WORKER
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                worker
+                    .as_ref()
+                    .unwrap()
+                    .commands
+                    .send(HookCommand::RemoveKeyboard(reply))
+                    .unwrap();
+                unsafe {
+                    PostThreadMessageW(HOOK_THREAD.load(Ordering::Acquire), REFRESH_HOOK, 0, 0)
+                };
+            }
+            assert!(removed.recv_timeout(Duration::from_secs(2)).unwrap());
+            assert_ne!(HOOK_THREAD.load(Ordering::Acquire), 0);
+            assert!(listen());
+        }
+        shutdown();
+    }
+
+    #[test]
+    fn ctrl_shortcuts_pass_when_live_input_is_off() {
+        let mut routing = ModifierRouting::default();
+        assert_eq!(
+            routing.route(VK_RCONTROL, true, false, true, false, false),
+            KeyRoute::Pass
+        );
+        assert_eq!(
+            routing.route(0x43, true, true, false, false, false),
+            KeyRoute::Pass
+        );
+        assert_eq!(
+            routing.route(0x43, false, true, false, false, false),
+            KeyRoute::Pass
+        );
+        assert_eq!(
+            routing.route(VK_RCONTROL, false, false, true, false, false),
+            KeyRoute::Pass
+        );
+    }
+
+    #[test]
+    fn a_live_chord_keeps_its_modifiers_out_of_windows_in_either_release_order() {
+        for order in [[VK_LCONTROL, 120], [120, VK_LCONTROL]] {
+            let mut routing = ModifierRouting::default();
+            assert_eq!(
+                routing.route(VK_LCONTROL, true, true, true, true, false),
+                KeyRoute::Suppress
+            );
+            assert_eq!(
+                routing.route(VK_LCONTROL, true, true, true, true, false),
+                KeyRoute::Suppress
+            );
+            assert_eq!(
+                routing.route(120, true, false, true, true, false),
+                KeyRoute::Suppress
+            );
+            for code in order {
+                assert_eq!(
+                    routing.route(code, false, code == VK_LCONTROL, true, true, false),
+                    KeyRoute::Suppress
+                );
+            }
+            assert!(routing.deferred.is_empty());
+            assert!(routing.forwarded.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_live_modifier_is_replayed_before_an_ordinary_shortcut_key() {
+        let mut routing = ModifierRouting::default();
+        assert_eq!(
+            routing.route(VK_LCONTROL, true, true, true, true, false),
+            KeyRoute::Suppress
+        );
+        assert_eq!(
+            routing.route(VK_LSHIFT, true, true, true, true, false),
+            KeyRoute::Suppress
+        );
+        assert_eq!(
+            routing.route(0x43, true, true, false, true, false),
+            KeyRoute::Replay(vec![VK_LCONTROL, VK_LSHIFT, 0x43])
+        );
+        assert_eq!(
+            routing.route(0x43, false, true, false, true, false),
+            KeyRoute::Pass
+        );
+        assert_eq!(
+            routing.route(VK_LCONTROL, false, false, true, true, false),
+            KeyRoute::Pass
+        );
+        assert_eq!(
+            routing.route(VK_LSHIFT, false, false, true, true, false),
+            KeyRoute::Pass
+        );
+        assert!(routing.forwarded.is_empty());
+    }
+
+    #[test]
+    fn capture_suppresses_new_modifiers_but_releases_previously_forwarded_ones() {
+        let mut routing = ModifierRouting::default();
+        assert_eq!(
+            routing.route(VK_RCONTROL, true, false, true, false, false),
+            KeyRoute::Pass
+        );
+        assert_eq!(
+            routing.route(VK_LSHIFT, true, false, false, false, true),
+            KeyRoute::Suppress
+        );
+        assert_eq!(
+            routing.route(VK_RCONTROL, false, false, true, false, true),
+            KeyRoute::Pass
+        );
+        assert_eq!(
+            routing.route(VK_LSHIFT, false, false, false, false, true),
+            KeyRoute::Suppress
+        );
+    }
+
+    #[test]
+    fn own_typing_is_ignored_but_remapped_presses_and_releases_are_accepted() {
+        let event = KBDLLHOOKSTRUCT {
+            vkCode: VK_V as u32,
+            scanCode: 0,
+            flags: LLKHF_INJECTED,
+            time: 0,
+            dwExtraInfo: INPUT_MARKER,
+        };
+        assert!(!accepts_key(&event));
+        let own_release = KBDLLHOOKSTRUCT {
+            flags: LLKHF_INJECTED | 0x80,
+            ..event
+        };
+        assert!(!accepts_key(&own_release));
+        let remapped = KBDLLHOOKSTRUCT {
+            dwExtraInfo: 0,
+            ..event
+        };
+        assert!(accepts_key(&remapped));
+        let remapped_release = KBDLLHOOKSTRUCT {
+            flags: LLKHF_INJECTED | 0x80,
+            ..remapped
+        };
+        assert!(accepts_key(&remapped_release));
+        let paste_key = key(VK_V, 0, KEYEVENTF_KEYUP);
+        assert_eq!(unsafe { paste_key.Anonymous.ki.dwExtraInfo }, INPUT_MARKER);
+    }
+
+    #[test]
+    fn altgr_synthetic_control_is_not_a_capture_component() {
+        let fake_control = KBDLLHOOKSTRUCT {
+            vkCode: VK_LCONTROL as u32,
+            scanCode: 0x21d,
+            flags: 0,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        assert!(!accepts_key(&fake_control));
+        let physical_control = KBDLLHOOKSTRUCT {
+            scanCode: 0x1d,
+            ..fake_control
+        };
+        assert!(accepts_key(&physical_control));
+    }
 
     #[test]
     fn volume_scales_the_samples_and_nothing_else() {

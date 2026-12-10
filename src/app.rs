@@ -14,6 +14,30 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
+/// Only the dedicated test editor may receive dictation inside Blah's own process.
+pub static DICTATION_TEST_FOCUSED: AtomicBool = AtomicBool::new(false);
+
+pub fn can_dictate_to(target: i32) -> bool {
+    target != std::process::id() as i32 || DICTATION_TEST_FOCUSED.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn dictation_targets_settings_only_while_its_test_editor_is_focused() {
+        let own = std::process::id() as i32;
+        DICTATION_TEST_FOCUSED.store(false, Ordering::Release);
+        assert!(can_dictate_to(own.wrapping_add(1)));
+        assert!(!can_dictate_to(own));
+        DICTATION_TEST_FOCUSED.store(true, Ordering::Release);
+        assert!(can_dictate_to(own));
+        DICTATION_TEST_FOCUSED.store(false, Ordering::Release);
+        assert!(!can_dictate_to(own));
+    }
+}
+
 pub struct App {
     pub core: Core,
     pub ui: ui::State,
@@ -55,6 +79,7 @@ impl Download {
 /// Recording a new dictation key in Settings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeyCapture {
+    pub session: usize,
     /// The key held right now. Releasing it makes it the dictation key.
     pub candidate: Option<String>,
     /// A hint, or why the last press was not accepted.
@@ -134,6 +159,18 @@ impl Core {
         if let Some(app) = &self.app {
             app.open();
             app.focus();
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn toggle_settings(&mut self) {
+        if let Some(app) = self.app.clone() {
+            if app.is_visible() {
+                self.cancel_key_capture();
+                app.hide();
+            } else {
+                self.show_settings();
+            }
         }
     }
 
@@ -349,6 +386,7 @@ impl Core {
             return;
         }
         self.key_capture = Some(KeyCapture {
+            session: 0,
             candidate: None,
             message: Some("Press a key or combination. Escape cancels.".into()),
         });
@@ -365,41 +403,51 @@ impl Core {
         }
         // The UI owns the capture state. The worker only receives the resulting Key events and
         // never arms a second, competing capture session.
-        keys::begin_capture();
-        self.send(Event::CaptureKey(true));
+        let session = keys::begin_capture();
+        self.key_capture.as_mut().unwrap().session = session;
+        #[cfg(debug_assertions)]
+        eprintln!("binding-capture: armed {session}");
+        self.send(Event::CaptureKey);
     }
 
     pub fn cancel_key_capture(&mut self) {
-        if self.key_capture.take().is_some() {
+        if let Some(_capture) = self.key_capture.take() {
+            #[cfg(debug_assertions)]
+            eprintln!("binding-capture: cancelled {}", _capture.session);
             keys::end_capture();
-            self.send(Event::CaptureKey(false));
+            self.send(Event::CaptureKey);
         }
     }
 
     /// Called as the recording progresses, and with the key once one was chosen.
     pub fn key_captured(&mut self, capture: KeyCapture, chosen: Option<DictationKey>) {
-        if self.key_capture.is_none() {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "binding-capture: update {} chosen={} current={:?}",
+            capture.session,
+            chosen.is_some(),
+            self.key_capture.as_ref().map(|capture| capture.session)
+        );
+        if !self
+            .key_capture
+            .as_ref()
+            .is_some_and(|current| current.session == capture.session)
+        {
             return;
         }
         match chosen {
             Some(key) => {
                 self.key_capture = None;
                 keys::end_capture();
-                let alternate = self.key_capture_slot == 1;
                 let mut key = key;
-                key.toggle = if alternate {
-                    self.prefs
-                        .alternate_key
-                        .as_ref()
-                        .is_some_and(|current| current.toggle)
-                } else {
-                    self.prefs.key.toggle
-                };
+                let slot = self.key_capture_slot;
+                key.toggle = self
+                    .prefs
+                    .binding(slot)
+                    .is_some_and(|current| current.toggle);
                 self.change(|prefs| {
-                    if alternate {
-                        prefs.alternate_key = Some(key)
-                    } else {
-                        prefs.key = key
+                    if let Some(current) = prefs.binding_mut(slot) {
+                        *current = key;
                     }
                 });
             }
@@ -409,9 +457,31 @@ impl Core {
         }
     }
 
-    pub fn reset_key(&mut self) {
+    pub fn key_capture_cancelled(&mut self, session: usize) {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "binding-capture: cancel {session} current={:?}",
+            self.key_capture.as_ref().map(|capture| capture.session)
+        );
+        if self
+            .key_capture
+            .as_ref()
+            .is_some_and(|current| current.session == session)
+        {
+            self.cancel_key_capture();
+        }
+    }
+
+    pub fn reset_key(&mut self, slot: usize) {
         if !self.status.busy {
-            self.change(|prefs| prefs.key = DictationKey::standard());
+            self.change(|prefs| {
+                let key = prefs.binding_mut(slot);
+                if let Some(key) = key {
+                    let toggle = key.toggle;
+                    *key = DictationKey::standard();
+                    key.toggle = toggle;
+                }
+            });
         }
     }
 

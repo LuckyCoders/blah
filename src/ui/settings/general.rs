@@ -5,15 +5,30 @@ use super::{CHECK_CIRCLE, PLAY, RESET, caption, cell, form, line, problem, secti
 use crate::app::{App, Permission};
 use crate::models;
 use crate::platform;
-use crate::prefs::{BARS_HEIGHT_RANGE, BARS_WIDTH_RANGE, DictationKey, DropColor, IndicatorAnimation, IndicatorStyle, Sound};
+use crate::prefs::{
+    BARS_HEIGHT_RANGE, BARS_WIDTH_RANGE, DictationKey, DropColor, IndicatorAnimation,
+    IndicatorStyle, Sound,
+};
 use crate::ui::{Page, go};
 use rune::color::srgb_decode;
 use rune::{Color, El, Shape, ShapeGradient, canvas, col, el, icon, row, text};
-use rune_kit::{Button, Checkbox, IconButton, Kit, SegmentedControl, Slider, Switch, TextInput, glyphs};
+use rune_kit::{
+    Button, Checkbox, IconButton, Kit, SegmentedControl, Slider, Switch, TextInput, glyphs,
+};
 
 const KEYBOARD: &str = "x-apple.systempreferences:com.apple.Keyboard-Settings.extension";
 /// Positions as `Prefs::position` numbers them.
-const POSITIONS: [&str; 9] = ["Top left", "Top center", "Top right", "Center left", "Center", "Center right", "Bottom left", "Bottom center", "Bottom right"];
+const POSITIONS: [&str; 9] = [
+    "Top left",
+    "Top center",
+    "Top right",
+    "Center left",
+    "Center",
+    "Center right",
+    "Bottom left",
+    "Bottom center",
+    "Bottom right",
+];
 
 pub(super) fn page(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let access = (!app.core.status.permissions.all()).then(|| access(app, k));
@@ -52,48 +67,130 @@ fn access(app: &App, k: &Kit) -> El {
 
 fn keyboard(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let core = &app.core;
-    let key = if app.ui.binding_slot == 1 { core.prefs.alternate_key.as_ref().unwrap_or(&core.prefs.key) } else { &core.prefs.key };
+    let count = core.prefs.bindings().count();
+    let slot = app.ui.binding_slot.min(count - 1);
+    let key = core.prefs.binding(slot).expect("there is always a binding slot");
     let busy = core.status.busy;
     let recorder = match &core.key_capture {
         Some(capture) => {
-            let prompt = capture.candidate.as_ref().map_or("Press a key or combination…".to_owned(), |key| format!("Release {key}…"));
+            let prompt = capture
+                .candidate
+                .as_ref()
+                .map_or("Press a key or combination…".to_owned(), |key| format!("Release {key}…"));
             let cancel = Button::new("Cancel").on_press(|app: &mut App| app.core.cancel_key_capture());
-            let controls = row().gap(10.0).center_y().child(text(prompt).font(k.ty.ui).color(k.c.text_muted)).child(cancel.build(k));
+            let controls = row()
+                .gap(10.0)
+                .center_y()
+                .child(text(prompt).font(k.ty.ui).color(k.c.text_muted))
+                .child(cancel.build(k));
             let message = capture.message.as_ref().map(|message| caption(k, message).px(14.0).pb(10.0));
             col().w_full().child(line(k, "Dictation key", controls)).children(message)
         }
         None => {
-            let record = Button::new(key.label.clone()).help("Record a dictation key").disabled(busy).on_press(|app: &mut App| { app.ui.manual_keys = None; app.ui.open = None; app.core.key_capture_slot = app.ui.binding_slot; app.core.begin_key_capture(); });
+            let record = Button::new(key.label.clone())
+                .help("Record a dictation key")
+                .disabled(busy)
+                .on_press(|app: &mut App| {
+                    app.ui.manual_keys = None;
+                    app.ui.open = None;
+                    app.core.key_capture_slot = app.ui.binding_slot;
+                    app.core.begin_key_capture();
+                });
             let standard = DictationKey::standard();
-            let reset = (key.code_list() != standard.code_list()).then(|| {
-                let reset = IconButton::new(&RESET).label(format!("Reset dictation key to {}", standard.label)).help(format!("Reset to {}", standard.label));
-                reset.disabled(busy).on_press(|app: &mut App| app.core.reset_key()).build(k)
+            let reset = (key.assigned && key.code_list() != standard.code_list()).then(|| {
+                IconButton::new(&RESET)
+                    .label(format!("Reset dictation key to {}", standard.label))
+                    .help(format!("Reset to {}", standard.label))
+                    .disabled(busy)
+                    .on_press(|app: &mut App| app.core.reset_key(app.ui.binding_slot))
+                    .build(k)
             });
             let record = record.build(k).label(format!("Record dictation key: {}", key.label));
             line(k, "Dictation key", row().gap(8.0).center_y().child(record).children(reset))
         }
     };
-    // Only the Globe key needs a system setting changed, and only a Mac has one.
-    let mac = cfg!(target_os = "macos");
-    let settings = mac.then(|| cell(Button::new("Open Keyboard Settings…").on_press(|app: &mut App| app.core.open_system_settings(KEYBOARD)).build(k)));
-    let alternate = app.ui.binding_slot == 1;
-    let has_binding = !alternate || core.prefs.alternate_key.is_some();
-    let selected_toggle = if alternate {
-        core.prefs
-            .alternate_key
-            .as_ref()
-            .is_some_and(|binding| binding.toggle)
+    let add = Button::new("+")
+        .help("Add binding")
+        .disabled(busy)
+        .on_press(|app: &mut App| {
+            app.core.cancel_key_capture();
+            app.ui.manual_keys = None;
+            app.ui.open = None;
+            app.core.change(|prefs| prefs.add_binding());
+            app.ui.binding_slot = app.core.prefs.bindings().count() - 1;
+        })
+        .build(k)
+        .label("Add binding");
+    let slots = (0..count).map(|index| {
+        Button::new(format!("Binding {}", index + 1))
+            .variant(rune_kit::ButtonVariant::Ghost)
+            .pressed(index == slot)
+            .disabled(busy)
+            .on_press(move |app: &mut App| {
+                app.core.cancel_key_capture();
+                app.ui.manual_keys = None;
+                app.ui.open = None;
+                app.ui.binding_slot = index;
+            })
+            .build(k)
+    });
+    let remove = IconButton::new(&glyphs::CLOSE)
+        .label("Remove binding")
+        .help("Remove selected binding")
+        .disabled(busy || (count == 1 && !key.assigned))
+        .on_press(|app: &mut App| {
+            app.core.cancel_key_capture();
+            app.ui.manual_keys = None;
+            app.ui.open = None;
+            let slot = app.ui.binding_slot;
+            app.core.change(|prefs| prefs.remove_binding(slot));
+            app.ui.binding_slot = slot.min(app.core.prefs.bindings().count() - 1);
+        })
+        .build(k);
+    let tabs = row().w_full().flex_wrap().gap(6.0).center_y().child(add).children(slots).child(remove);
+    let mode = select(app, "binding-mode", "Mode", &["Hold", "Toggle"], move |app, name| {
+        app.core.change(|prefs| {
+            if let Some(binding) = prefs.binding_mut(slot) {
+                binding.toggle = name == "Toggle";
+            }
+        });
+    })
+    .current(Some(if key.toggle { "Toggle" } else { "Hold" }))
+    .disabled(busy)
+    .build(k, layer);
+    let choices = key_choices();
+    let mut chips = Vec::new();
+    for (index, code) in key.code_list().iter().enumerate() {
+        if index > 0 {
+            chips.push(text("+").font(k.ty.ui).color(k.c.text_muted));
+        }
+        let label = choices
+            .iter()
+            .find(|(known, _)| known == code)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| format!("Key {code}"));
+        chips.push(
+            row()
+                .gap(6.0)
+                .center_y()
+                .px(10.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(k.c.layer_02)
+                .child(text(label).font(k.ty.ui).color(k.c.text_base)),
+        );
+    }
+    let mode_hint = if !key.assigned {
+        "Assign a key or combination to use this binding."
+    } else if key.toggle {
+        "Press this binding once to start recording and again to stop."
     } else {
-        core.prefs.key.toggle
+        "Hold these keys together to dictate; releasing them stops recording."
     };
-    let footer = match mac && key.code_list() == DictationKey::standard().code_list() {
-        true => "Set Press Globe key to Do Nothing in macOS Keyboard settings.".to_owned(),
-        false if has_binding && selected_toggle => format!(
-            "Press {} once to start recording and again to stop it.",
-            key.label
-        ),
-        false => format!("{} is reserved for dictation while its full binding is held.", key.label),
-    };
+    let status = col()
+        .gap(8.0)
+        .child(text(mode_hint).font(k.ty.caption()).color(k.c.text_muted))
+        .child(row().flex_wrap().gap(8.0).center_y().children(chips));
     let sounds = Checkbox::new(core.prefs.key_sounds)
         .label("Play a sound on dictation key press and release")
         .disabled(busy)
@@ -107,51 +204,32 @@ fn keyboard(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             });
         });
     let manual = manual_binding(app, k, layer);
-    let slots = SegmentedControl::new(&["Binding 1", "Binding 2"], Some(app.ui.binding_slot)).label("Binding").on_pick(|app: &mut App, index, _| { app.core.cancel_key_capture(); app.ui.manual_keys = None; app.ui.open = None; app.ui.binding_slot = index; });
-    let selected = if app.ui.binding_slot == 1 { core.prefs.alternate_key.as_ref() } else { Some(&core.prefs.key) };
-    let mut chips = Vec::new();
-    if let Some(binding) = selected {
-        let codes = binding.code_list();
-        let choices = key_choices();
-        for (index, code) in codes.iter().enumerate() {
-            if index > 0 { chips.push(text("+").font(k.ty.ui).color(k.c.text_muted)); }
-            let label = choices.iter().find(|(known,_)| known == code).map(|(_,name)| name.clone()).unwrap_or_else(|| format!("Key {code}"));
-            chips.push(row().gap(6.0).center_y().px(10.0).py(6.0).radius(8.0).fill(k.c.layer_02).child(text(label).font(k.ty.ui).color(k.c.text_base)));
-        }
+    let mac = cfg!(target_os = "macos");
+    let settings = mac.then(|| {
+        cell(
+            Button::new("Open Keyboard Settings…")
+                .on_press(|app: &mut App| app.core.open_system_settings(KEYBOARD))
+                .build(k),
+        )
+    });
+    let footer = if mac && key.code_list() == DictationKey::standard().code_list() {
+        "Set Press Globe key to Do Nothing in macOS Keyboard settings.".to_owned()
+    } else if !key.assigned {
+        "Choose a key by recording it or selecting it manually.".to_owned()
+    } else if key.toggle {
+        format!("Press {} once to start recording and again to stop it.", key.label)
     } else {
-        chips.push(text("Not assigned").font(k.ty.ui).color(k.c.text_muted));
-    }
-    let mode_key = if alternate {
-        "binding-2-mode"
-    } else {
-        "binding-1-mode"
+        format!("{} is reserved for dictation while its full binding is held.", key.label)
     };
-    let mode_options = ["Hold", "Toggle"];
-    let mode = select(app, mode_key, "Mode", &mode_options, move |app, name| {
-        let toggle = name == "Toggle";
-        app.core.change(|prefs| {
-            if alternate {
-                if let Some(binding) = &mut prefs.alternate_key {
-                    binding.toggle = toggle;
-                }
-            } else {
-                prefs.key.toggle = toggle;
-            }
-        });
-    })
-    .current(Some(if selected_toggle { "Toggle" } else { "Hold" }))
-    .disabled(busy || !has_binding)
-    .build(k, layer);
-    let mode_hint = if !has_binding {
-        "Assign Binding 2 first to choose its recording mode."
-    } else if selected_toggle {
-        "Press a binding once to start recording and press it again to stop."
-    } else {
-        "Hold these keys together to dictate; releasing them stops recording."
-    };
-    let status = col().gap(8.0).child(text(mode_hint).font(k.ty.caption()).color(k.c.text_muted)).child(row().flex_wrap().gap(8.0).center_y().children(chips));
-    let remove = Button::new("Remove binding 2").disabled(busy || core.prefs.alternate_key.is_none()).on_press(|app: &mut App| { app.core.cancel_key_capture(); app.ui.manual_keys = None; app.core.change(|prefs| prefs.alternate_key = None); });
-    section(k, "Keyboard", [cell(slots.build(k)), cell(status), line(k, "Capture mode", mode), recorder, manual, cell(remove.build(k))].into_iter().chain(settings).chain([line(k, "Key sounds", sounds.build(k))]), &footer)
+    section(
+        k,
+        "Keyboard",
+        [cell(tabs), cell(status), line(k, "Capture mode", mode), recorder, manual]
+            .into_iter()
+            .chain(settings)
+            .chain([line(k, "Key sounds", sounds.build(k))]),
+        &footer,
+    )
 }
 
 fn key_choices() -> Vec<(u16, String)> {
@@ -173,68 +251,143 @@ fn key_choices() -> Vec<(u16, String)> {
 
 fn manual_binding(app: &App, k: &Kit, _layer: &mut Vec<El>) -> El {
     let Some(draft) = &app.ui.manual_keys else {
-        return cell(Button::new("Choose keys manually…").disabled(app.core.status.busy).on_press(|app: &mut App| {
-            app.core.cancel_key_capture();
-            app.ui.manual_keys = Some(if app.ui.binding_slot == 1 { app.core.prefs.alternate_key.as_ref().map(DictationKey::code_list).unwrap_or_default() } else { app.core.prefs.key.code_list() });
-        }).build(k));
+        return cell(
+            Button::new("Choose keys manually…")
+                .disabled(app.core.status.busy)
+                .on_press(|app: &mut App| {
+                    app.core.cancel_key_capture();
+                    app.ui.manual_keys = Some(app.core.prefs.binding(app.ui.binding_slot).map(DictationKey::code_list).unwrap_or_default());
+                })
+                .build(k),
+        );
     };
     let choices = key_choices();
     let query = app.ui.key_search.text.to_lowercase();
-    let names: Vec<&str> = choices.iter().filter(|(_,name)| name.to_lowercase().contains(&query)).map(|(_,name)| name.as_str()).collect();
+    let names: Vec<&str> = choices
+        .iter()
+        .filter(|(_, name)| name.to_lowercase().contains(&query))
+        .map(|(_, name)| name.as_str())
+        .collect();
     let mut controls = Vec::new();
-    const IDS: [&str; 8] = ["binding-0","binding-1","binding-2","binding-3","binding-4","binding-5","binding-6","binding-7"];
+    const IDS: [&str; 8] = ["binding-0", "binding-1", "binding-2", "binding-3", "binding-4", "binding-5", "binding-6", "binding-7"];
     for (index, code) in draft.iter().take(8).enumerate() {
-        let current = choices.iter().find(|(known,_)| known == code).map(|(_,name)| name.as_str());
+        let current = choices.iter().find(|(known, _)| known == code).map(|(_, name)| name.as_str());
         let picker = select(app, IDS[index], "Key", &names, move |app, name| {
-            if let Some((code,_)) = key_choices().into_iter().find(|(_,label)| label == name) {
+            if let Some((code, _)) = key_choices().into_iter().find(|(_, label)| label == name) {
                 if let Some(draft) = &mut app.ui.manual_keys {
-                    if !draft.contains(&code) { draft[index] = code; }
+                    if !draft.contains(&code) {
+                        draft[index] = code;
+                    }
                 }
             }
         });
-        controls.push(picker.current(current).trigger(k));
-        controls.push(Button::new("×").on_press(move |app: &mut App| { if let Some(draft) = &mut app.ui.manual_keys { draft.remove(index); } }).build(k));
+        controls.push(picker.current(current).disabled(app.core.status.busy).trigger(k));
+        controls.push(
+            Button::new("×")
+                .disabled(app.core.status.busy)
+                .on_press(move |app: &mut App| {
+                    if let Some(draft) = &mut app.ui.manual_keys {
+                        draft.remove(index);
+                    }
+                })
+                .build(k),
+        );
     }
-    let add = Button::new("Add key").disabled(draft.len() >= 8).on_press(|app: &mut App| {
+    let add = Button::new("Add key").disabled(draft.len() >= 8 || app.core.status.busy).on_press(|app: &mut App| {
         if let Some(draft) = &mut app.ui.manual_keys {
-            if let Some((code,_)) = key_choices().into_iter().find(|(code,_)| !draft.contains(code)) { draft.push(code); }
+            if let Some((code, _)) = key_choices().into_iter().find(|(code, _)| !draft.contains(code)) {
+                draft.push(code);
+            }
         }
     });
-    let save = Button::new("Save binding").disabled(draft.is_empty()).on_press(|app: &mut App| {
-        if let Some(codes) = app.ui.manual_keys.take() {
-            let choices = key_choices();
-            let labels = codes.iter().map(|code| choices.iter().find(|(known,_)| known == code).map(|(_,label)| label.clone()).unwrap_or_else(|| format!("Key {code}"))).collect();
-            let alternate = app.ui.binding_slot == 1;
-            let mut key = DictationKey::from_codes(codes, labels);
-            key.toggle = if alternate {
-                app.core
-                    .prefs
-                    .alternate_key
-                    .as_ref()
-                    .is_some_and(|current| current.toggle)
-            } else {
-                app.core.prefs.key.toggle
-            };
-            app.core.change(|prefs| if alternate { prefs.alternate_key = Some(key) } else { prefs.key = key });
-        }
-        app.ui.open = None;
-    });
-    let list = app.ui.open.and_then(|open| IDS.iter().position(|id| *id == open)).filter(|index| *index < draft.len()).map(|index| {
-        let search = TextInput::new(&app.ui.key_search).label("Search keys").placeholder("Search keys…").leading_icon(&glyphs::SEARCH).width(Some(280.0));
-        let options = names.iter().map(|name| {
-            let label = (*name).to_owned();
-            let choice = label.clone();
-            Button::new(label).on_press(move |app: &mut App| {
-                if let Some((code,_)) = key_choices().into_iter().find(|(_,name)| name == &choice) {
-                    if let Some(draft) = &mut app.ui.manual_keys { if index < draft.len() && !draft.contains(&code) { draft[index] = code; } }
-                }
-                app.ui.open = None;
-                app.ui.key_search = rune::TextEdit::new("");
-            }).build(k)
+    let save = Button::new("Save binding")
+        .disabled(draft.is_empty() || app.core.status.busy)
+        .on_press(|app: &mut App| {
+            if let Some(codes) = app.ui.manual_keys.take() {
+                let choices = key_choices();
+                let labels = codes
+                    .iter()
+                    .map(|code| {
+                        choices
+                            .iter()
+                            .find(|(known, _)| known == code)
+                            .map(|(_, label)| label.clone())
+                            .unwrap_or_else(|| format!("Key {code}"))
+                    })
+                    .collect();
+                let slot = app.ui.binding_slot;
+                let mut key = DictationKey::from_codes(codes, labels);
+                key.toggle = app.core.prefs.binding(slot).is_some_and(|current| current.toggle);
+                app.core.change(|prefs| {
+                    if let Some(binding) = prefs.binding_mut(slot) {
+                        *binding = key;
+                    }
+                });
+            }
+            app.ui.open = None;
         });
-        col().key("binding-key-picker").w_full().gap(6.0).padding(10.0).radius(8.0).fill(k.c.layer_02).child(search.build(k).key("binding-key-search")).child(col().w_full().h(220.0).gap(4.0).scroll(rune::ScrollSpec { stick_bottom: false }).children(options))
-    });
-    cell(col().w_full().gap(10.0).child(row().flex_wrap().gap(8.0).children(controls)).children(list).child(row().gap(8.0).child(add.build(k)).child(save.build(k)).child(Button::new("Cancel").on_press(|app: &mut App| { app.ui.manual_keys = None; app.ui.open = None; }).build(k))))
+    let list = app
+        .ui
+        .open
+        .and_then(|open| IDS.iter().position(|id| *id == open))
+        .filter(|index| *index < draft.len())
+        .map(|index| {
+            let search = TextInput::new(&app.ui.key_search)
+                .label("Search keys")
+                .placeholder("Search keys…")
+                .leading_icon(&glyphs::SEARCH)
+                .width(None)
+                .on_edit(|app: &mut App| &mut app.ui.key_search);
+            let options = names.iter().map(|name| {
+                let label = (*name).to_owned();
+                let choice = label.clone();
+                let option = row()
+                    .w_full()
+                    .h(26.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(4.0)
+                    .role("button")
+                    .label(label.clone())
+                    .focusable(true)
+                    .press_on_return()
+                    .child(text(label).font(k.ty.ui).color(k.c.text_base).a11y_hidden())
+                    .on_press(move |app: &mut App| {
+                        if let Some((code, _)) = key_choices().into_iter().find(|(_, name)| name == &choice) {
+                            if let Some(draft) = &mut app.ui.manual_keys {
+                                if index < draft.len() && !draft.contains(&code) {
+                                    draft[index] = code;
+                                }
+                            }
+                        }
+                        app.ui.open = None;
+                        app.ui.key_search = rune::TextEdit::new("");
+                    });
+                k.interactive(option)
+            });
+            col()
+                .key("binding-key-picker")
+                .w(300.0)
+                .self_start()
+                .gap(4.0)
+                .padding(6.0)
+                .radius(8.0)
+                .fill(k.c.layer_02)
+                .child(search.build(k).key("binding-key-search"))
+                .child(col().w_full().h(180.0).gap(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).children(options))
+        });
+    cell(
+        col().w_full().gap(10.0).child(row().flex_wrap().gap(8.0).children(controls)).children(list).child(
+            row().gap(8.0).child(add.build(k)).child(save.build(k)).child(
+                Button::new("Cancel")
+                    .on_press(|app: &mut App| {
+                        app.ui.manual_keys = None;
+                        app.ui.open = None;
+                    })
+                    .build(k),
+            ),
+        ),
+    )
 }
 
 fn live(app: &App, k: &Kit) -> El {

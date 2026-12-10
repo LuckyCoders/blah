@@ -8,6 +8,7 @@ use crate::replacements::Replacement;
 
 pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("general", |app| ready(app, Page::General)),
+    ("test-dictation", |app| ready(app, Page::TestDictation)),
     ("general-setup", |app| {
         ready(app, Page::General);
         let core = &mut app.core;
@@ -15,7 +16,11 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
         core.status.text = "Allow access to start dictating".into();
         core.status.notice = Some("Blah cannot hear the dictation key until Input Monitoring is allowed.".into());
         core.login.needs_approval = true;
-        core.key_capture = Some(KeyCapture { candidate: None, message: Some("Press a key or combination. Escape cancels.".into()) });
+        core.key_capture = Some(KeyCapture {
+            session: 0,
+            candidate: None,
+            message: Some("Press a key or combination. Escape cancels.".into()),
+        });
     }),
     ("general-notch", |app| {
         ready(app, Page::General);

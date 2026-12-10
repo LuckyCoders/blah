@@ -39,8 +39,8 @@ pub enum Event {
     /// The settings window appeared: report microphones and permissions now.
     Refresh,
     RequestPermission(Permission),
-    /// Start or stop recording a new dictation key.
-    CaptureKey(bool),
+    /// The UI-owned binding capture state changed.
+    CaptureKey,
     PreviewSound(bool),
     PreviewIndicator,
     DismissNotice,
@@ -289,27 +289,33 @@ impl Dictation {
                 }
             }
             Event::Key(Key::Captured(capture, chosen)) => {
-                self.capturing_key = chosen.is_none();
+                self.capturing_key = keys::is_capturing();
                 self.app
                     .update(move |app, _| app.core.key_captured(capture, chosen));
             }
-            Event::Key(Key::CaptureCancelled) => {
-                self.capturing_key = false;
-                self.app.update(|app, _| app.core.cancel_key_capture());
+            Event::Key(Key::CaptureCancelled { session }) => {
+                self.capturing_key = keys::is_capturing();
+                self.app
+                    .update(move |app, _| app.core.key_capture_cancelled(session));
             }
-            Event::CaptureKey(on) => {
-                self.capturing_key = on && self.capture.is_none();
+            Event::CaptureKey => {
+                // The UI may already have cancelled and started a newer session before this
+                // notification arrives. Never stop that newer capture using an older message.
+                self.capturing_key = keys::is_capturing() && self.capture.is_none();
                 self.sync_keys();
-                if on && !self.listening {
+                if self.capturing_key && !self.listening {
                     self.capturing_key = false;
-                    self.app.update(|app, _| app.core.cancel_key_capture());
+                    if let Some(session) = keys::capture_session() {
+                        self.app
+                            .update(move |app, _| app.core.key_capture_cancelled(session));
+                    }
                     self.set_notice(platform::CANNOT_LISTEN);
                 }
             }
             Event::Prefs(prefs) => {
                 self.prefs = *prefs;
                 keys::TYPES_WHILE_HELD.store(self.prefs.live, Ordering::Relaxed);
-                keys::set_bindings(&self.prefs.key, self.prefs.alternate_key.as_ref());
+                keys::set_bindings(self.prefs.bindings());
                 // A changed setting is also the way to retry a model that failed to load.
                 self.model_error = None;
                 self.load_model();
@@ -465,9 +471,8 @@ impl Dictation {
             return self
                 .set_notice("No microphone is available. Connect a microphone and try again.");
         };
-        // Live input needs an app to type into.
-        let live =
-            self.prefs.live && target.is_some_and(|target| target != std::process::id() as i32);
+        // Blah's own window is a target only while its test editor has focus.
+        let live = self.prefs.live && target.is_some_and(crate::app::can_dictate_to);
         let (audio, transcript) =
             engine::transcribe(engine.clone(), self.prefs.languages.clone(), live);
         let audio = Arc::new(Mutex::new(Some(audio)));
@@ -646,10 +651,10 @@ impl Dictation {
     /// Runs the key tap exactly while it can do something.
     fn sync_keys(&mut self) {
         let wanted = self.permissions.all() && (self.engine.is_some() || self.capturing_key);
-        if wanted && !self.listening {
+        if wanted && (!self.listening || !keys::is_listening()) {
             let events = self.events.clone();
             self.listening = keys::start(move |key| drop(events.send(Event::Key(key))));
-            keys::set_bindings(&self.prefs.key, self.prefs.alternate_key.as_ref());
+            keys::set_bindings(self.prefs.bindings());
         } else if !wanted && self.listening {
             self.discard();
             keys::stop();
@@ -846,6 +851,7 @@ impl Typed {
         // Erasing and typing are only right where the text was typed and the caret still is.
         let moved = input != self.input
             || platform::frontmost_app() != Some(target)
+            || !crate::app::can_dictate_to(target)
             || !platform::can_paste();
         let (erase, rest) = change(&self.text, text);
         if moved || ((erase > 0 || !rest.is_empty()) && !platform::type_text(target, erase, rest)) {

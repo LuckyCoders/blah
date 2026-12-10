@@ -18,6 +18,8 @@ pub fn data_dir() -> PathBuf {
 pub struct DictationKey {
     pub code: u16,
     pub label: String,
+    #[serde(default = "default_assigned")]
+    pub assigned: bool,
     /// Hold to record by default; when true, press once to start and again to stop.
     #[serde(default)]
     pub toggle: bool,
@@ -34,6 +36,7 @@ impl DictationKey {
         Self {
             code,
             label: label.into(),
+            assigned: true,
             toggle: false,
             codes: Vec::new(),
         }
@@ -43,6 +46,7 @@ impl DictationKey {
         Self {
             code,
             label: label.into(),
+            assigned: true,
             toggle: false,
             codes: Vec::new(),
         }
@@ -50,7 +54,9 @@ impl DictationKey {
 
     /// Returns all physical keys in this binding, including the legacy `code` field.
     pub fn code_list(&self) -> Vec<u16> {
-        if self.codes.is_empty() {
+        if !self.assigned {
+            Vec::new()
+        } else if self.codes.is_empty() {
             vec![self.code]
         } else {
             self.codes.clone()
@@ -59,6 +65,9 @@ impl DictationKey {
 
     /// Builds a binding from the order in which the keys were pressed.
     pub fn from_codes(codes: Vec<u16>, labels: Vec<String>) -> Self {
+        if codes.is_empty() {
+            return Self::unassigned();
+        }
         let mut codes = codes;
         codes.dedup();
         let labels = labels.into_iter().take(codes.len()).collect::<Vec<_>>();
@@ -72,8 +81,17 @@ impl DictationKey {
         Self {
             code,
             label,
+            assigned: true,
             toggle: false,
             codes,
+        }
+    }
+
+    pub fn unassigned() -> Self {
+        Self {
+            assigned: false,
+            label: "Not assigned".into(),
+            ..Self::standard()
         }
     }
 
@@ -82,7 +100,7 @@ impl DictationKey {
         if self.codes.is_empty() {
             return;
         }
-        self.codes.retain(|code| *code != 0);
+        // Zero is a real physical key code on macOS (A).
         self.codes.dedup();
         if let Some(&first) = self.codes.first() {
             self.code = first;
@@ -91,6 +109,10 @@ impl DictationKey {
             self.codes.clear();
         }
     }
+}
+
+fn default_assigned() -> bool {
+    true
 }
 
 /// A microphone by its system ID, which stays the same across reconnects and restarts.
@@ -199,6 +221,8 @@ pub const DEFAULT_BARS_HEIGHT: f32 = 34.0;
 pub struct Prefs {
     pub key: DictationKey,
     pub alternate_key: Option<DictationKey>,
+    /// Further bindings; the original fields remain compatible with existing settings.
+    pub extra_keys: Vec<DictationKey>,
     /// Play the start and stop cue when the dictation binding is pressed and released.
     #[serde(default = "default_key_sounds")]
     pub key_sounds: bool,
@@ -232,6 +256,7 @@ impl Default for Prefs {
         Self {
             key: DictationKey::standard(),
             alternate_key: None,
+            extra_keys: Vec::new(),
             key_sounds: false,
             microphones: Vec::new(),
             model: "en-ru-uk".into(),
@@ -253,6 +278,43 @@ impl Default for Prefs {
 }
 
 impl Prefs {
+    pub fn bindings(&self) -> impl Iterator<Item = &DictationKey> {
+        std::iter::once(&self.key)
+            .chain(self.alternate_key.iter())
+            .chain(self.extra_keys.iter())
+    }
+
+    pub fn binding(&self, index: usize) -> Option<&DictationKey> {
+        self.bindings().nth(index)
+    }
+
+    pub fn binding_mut(&mut self, index: usize) -> Option<&mut DictationKey> {
+        std::iter::once(&mut self.key)
+            .chain(self.alternate_key.iter_mut())
+            .chain(self.extra_keys.iter_mut())
+            .nth(index)
+    }
+
+    pub fn add_binding(&mut self) {
+        if self.alternate_key.is_none() && self.extra_keys.is_empty() {
+            self.alternate_key = Some(DictationKey::unassigned());
+        } else {
+            self.extra_keys.push(DictationKey::unassigned());
+        }
+    }
+
+    pub fn remove_binding(&mut self, index: usize) {
+        let mut bindings: Vec<_> = self.bindings().cloned().collect();
+        if index >= bindings.len() {
+            return;
+        }
+        bindings.remove(index);
+        let mut bindings = bindings.into_iter();
+        self.key = bindings.next().unwrap_or_else(DictationKey::unassigned);
+        self.alternate_key = bindings.next();
+        self.extra_keys = bindings.collect();
+    }
+
     fn path() -> PathBuf {
         data_dir().join("preferences.json")
     }
@@ -270,6 +332,12 @@ impl Prefs {
             Err(_) => Prefs::default(),
         };
         prefs.key.normalize();
+        if let Some(key) = &mut prefs.alternate_key {
+            key.normalize();
+        }
+        for key in &mut prefs.extra_keys {
+            key.normalize();
+        }
         prefs.position = prefs.position.min(8);
         prefs.start_volume = prefs.start_volume.clamp(0.0, 1.0);
         prefs.stop_volume = prefs.stop_volume.clamp(0.0, 1.0);
@@ -302,6 +370,45 @@ fn default_key_sounds() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arbitrary_binding_slots_survive_save_load_and_removal_with_their_modes() {
+        let mut prefs = Prefs::default();
+        prefs.key.toggle = true;
+        for _ in 0..4 {
+            prefs.add_binding();
+        }
+        assert_eq!(prefs.bindings().count(), 5);
+        assert!(prefs.binding(4).unwrap().code_list().is_empty());
+        let mut third = DictationKey::single(120, "F9");
+        third.toggle = true;
+        *prefs.binding_mut(2).unwrap() = third;
+        let mut loaded: Prefs =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(loaded.bindings().count(), 5);
+        assert!(loaded.binding(2).unwrap().toggle);
+        assert_eq!(loaded.binding(2).unwrap().code_list(), vec![120]);
+        loaded.remove_binding(0);
+        assert_eq!(loaded.bindings().count(), 4);
+        assert_eq!(loaded.binding(1).unwrap().code_list(), vec![120]);
+        assert!(loaded.binding(1).unwrap().toggle);
+        loaded.remove_binding(0);
+        assert_eq!(loaded.key.code_list(), vec![120]);
+        assert!(loaded.key.toggle);
+    }
+
+    #[test]
+    fn removing_the_last_binding_leaves_an_inactive_editor_slot() {
+        let mut prefs = Prefs::default();
+        prefs.remove_binding(0);
+        assert_eq!(prefs.bindings().count(), 1);
+        assert!(!prefs.key.assigned);
+        assert!(prefs.key.code_list().is_empty());
+        let legacy: DictationKey =
+            serde_json::from_str(r#"{"code":163,"label":"Right Ctrl","toggle":true}"#).unwrap();
+        assert!(legacy.assigned);
+        assert!(legacy.toggle);
+    }
 
     #[test]
     fn a_style_that_no_longer_exists_does_not_reset_the_other_settings() {
@@ -352,5 +459,16 @@ mod tests {
         let old: DictationKey = serde_json::from_str(r#"{"code":120,"label":"F9"}"#).unwrap();
         assert_eq!(old.code_list(), vec![120]);
         assert!(!old.toggle);
+    }
+
+    #[test]
+    fn loading_a_chord_preserves_macos_a_keycode_zero_in_either_position() {
+        for codes in [vec![55, 0], vec![0, 55]] {
+            let key = DictationKey::from_codes(codes.clone(), vec!["Command".into(), "A".into()]);
+            let encoded = serde_json::to_string(&key).unwrap();
+            let mut loaded: DictationKey = serde_json::from_str(&encoded).unwrap();
+            loaded.normalize();
+            assert_eq!(loaded.code_list(), codes);
+        }
     }
 }

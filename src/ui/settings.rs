@@ -4,6 +4,7 @@ mod general;
 mod history;
 mod models;
 mod replacements;
+mod test_dictation;
 
 use super::{Page, go};
 use crate::app::App;
@@ -19,14 +20,20 @@ pub const CHROME: Chrome = Chrome { full_size_content: true, traffic_lights: Som
 /// Room the window's buttons take at the top.
 const TITLEBAR: f32 = 40.0;
 
-const PAGES: [(Page, &str, &Icon); 4] =
-    [(Page::General, "General", &GEAR), (Page::Models, "Models", &CHIP), (Page::Replacements, "Replacements", &REPLACE), (Page::History, "Transcript History", &glyphs::CLOCK)];
+const PAGES: [(Page, &str, &Icon); 5] = [
+    (Page::General, "General", &GEAR),
+    (Page::TestDictation, "Test dictation", &glyphs::MIC),
+    (Page::Models, "Models", &CHIP),
+    (Page::Replacements, "Replacements", &REPLACE),
+    (Page::History, "Transcript History", &glyphs::CLOCK),
+];
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let k = &kit(cx.system_dark());
     let mut layer = Vec::new();
     let page = match app.ui.page {
         Page::General => general::page(app, k, &mut layer),
+        Page::TestDictation => test_dictation::page(app, k),
         Page::Models => models::page(app, k, &mut layer),
         Page::Replacements => replacements::page(app, k),
         Page::History => history::page(app, k, &mut layer),

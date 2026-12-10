@@ -39,8 +39,13 @@ impl Clipboard {
             std::thread::sleep(Duration::from_millis(20));
         }
         check()?;
-        let in_front = |target: i32| platform::frontmost_app() == Some(target) && !platform::modifiers_held();
-        let Some(target) = target.filter(|&target| platform::can_paste() && target != std::process::id() as i32 && in_front(target)) else {
+        let in_front = |target: i32| {
+            platform::frontmost_app() == Some(target)
+                && !platform::modifiers_held()
+                && crate::app::can_dictate_to(target)
+        };
+        let Some(target) = target.filter(|&target| platform::can_paste() && in_front(target))
+        else {
             platform::copy(text);
             return Ok(false);
         };

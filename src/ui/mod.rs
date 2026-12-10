@@ -16,6 +16,8 @@ pub struct State {
     manual_keys: Option<Vec<u16>>,
     binding_slot: usize,
     key_search: TextEdit,
+    dictation_test: TextEdit,
+    dictation_test_focused: bool,
     page: Page,
     /// The select or menu that is open, by its key.
     open: Option<&'static str>,
@@ -32,6 +34,7 @@ pub struct State {
 enum Page {
     #[default]
     General,
+    TestDictation,
     Models,
     Replacements,
     History,
@@ -52,6 +55,10 @@ impl State {
 
 /// Shows `page`, with what changed outside the window since it was last read.
 fn go(app: &mut App, page: Page) {
+    if app.ui.page != page {
+        app.ui.dictation_test_focused = false;
+        crate::app::DICTATION_TEST_FOCUSED.store(false, std::sync::atomic::Ordering::Release);
+    }
     app.ui.manual_keys = None;
     (app.ui.page, app.ui.open) = (page, None);
     app.ui.sync_rules(&app.core.prefs);
@@ -63,6 +70,10 @@ fn go(app: &mut App, page: Page) {
 /// For `App::on_focus`. Coming back to the window shows what changed while it was away.
 /// Leaving it stops recording a dictation key, so a key pressed in another app is not taken.
 pub fn on_focus(app: &mut App, focused: bool, _: &mut Tx) {
+    crate::app::DICTATION_TEST_FOCUSED.store(
+        focused && app.ui.page == Page::TestDictation && app.ui.dictation_test_focused,
+        std::sync::atomic::Ordering::Release,
+    );
     if focused {
         app.core.refresh();
     } else {
