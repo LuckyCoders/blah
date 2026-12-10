@@ -13,6 +13,9 @@ use rune::{TextEdit, Tx};
 /// View state that is not a setting: the page shown, text being edited, open menus.
 #[derive(Default)]
 pub struct State {
+    manual_keys: Option<Vec<u16>>,
+    binding_slot: usize,
+    key_search: TextEdit,
     page: Page,
     /// The select or menu that is open, by its key.
     open: Option<&'static str>,
@@ -49,6 +52,7 @@ impl State {
 
 /// Shows `page`, with what changed outside the window since it was last read.
 fn go(app: &mut App, page: Page) {
+    app.ui.manual_keys = None;
     (app.ui.page, app.ui.open) = (page, None);
     app.ui.sync_rules(&app.core.prefs);
     // The dictation key is recorded on the General page only.

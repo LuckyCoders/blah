@@ -85,6 +85,7 @@ pub struct Core {
     pub login: Login,
     /// Set while Settings records a new dictation key.
     pub key_capture: Option<KeyCapture>,
+    pub key_capture_slot: usize,
     /// A problem saving settings.
     pub save_error: Option<String>,
     /// Absent in headless runs, where nothing listens.
@@ -105,6 +106,7 @@ impl Core {
             history_error: None,
             login: Login::default(),
             key_capture: None,
+            key_capture_slot: 0,
             save_error: None,
             events: None,
             app: None,
@@ -383,7 +385,23 @@ impl Core {
             Some(key) => {
                 self.key_capture = None;
                 keys::end_capture();
-                self.change(|prefs| prefs.key = key);
+                let alternate = self.key_capture_slot == 1;
+                let mut key = key;
+                key.toggle = if alternate {
+                    self.prefs
+                        .alternate_key
+                        .as_ref()
+                        .is_some_and(|current| current.toggle)
+                } else {
+                    self.prefs.key.toggle
+                };
+                self.change(|prefs| {
+                    if alternate {
+                        prefs.alternate_key = Some(key)
+                    } else {
+                        prefs.key = key
+                    }
+                });
             }
             None => {
                 self.key_capture = Some(capture);

@@ -18,6 +18,9 @@ pub fn data_dir() -> PathBuf {
 pub struct DictationKey {
     pub code: u16,
     pub label: String,
+    /// Hold to record by default; when true, press once to start and again to stop.
+    #[serde(default)]
+    pub toggle: bool,
     /// Additional keys in a chord. An empty list keeps the old single-key JSON format;
     /// `code` is always the first key for both old and new preferences.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -31,6 +34,7 @@ impl DictationKey {
         Self {
             code,
             label: label.into(),
+            toggle: false,
             codes: Vec::new(),
         }
     }
@@ -39,6 +43,7 @@ impl DictationKey {
         Self {
             code,
             label: label.into(),
+            toggle: false,
             codes: Vec::new(),
         }
     }
@@ -64,7 +69,12 @@ impl DictationKey {
             labels.join(" + ")
         };
         let codes = (codes.len() > 1).then_some(codes).unwrap_or_default();
-        Self { code, label, codes }
+        Self {
+            code,
+            label,
+            toggle: false,
+            codes,
+        }
     }
 
     /// Normalizes a file written by an older version or by a hand edit.
@@ -188,6 +198,7 @@ pub const DEFAULT_BARS_HEIGHT: f32 = 34.0;
 #[serde(default)]
 pub struct Prefs {
     pub key: DictationKey,
+    pub alternate_key: Option<DictationKey>,
     /// Play the start and stop cue when the dictation binding is pressed and released.
     #[serde(default = "default_key_sounds")]
     pub key_sounds: bool,
@@ -220,6 +231,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             key: DictationKey::standard(),
+            alternate_key: None,
             key_sounds: false,
             microphones: Vec::new(),
             model: "en-ru-uk".into(),
@@ -329,13 +341,16 @@ mod tests {
 
     #[test]
     fn a_chord_round_trips_and_old_single_key_stays_compatible() {
-        let key = DictationKey::from_codes(vec![162, 120], vec!["Ctrl".into(), "F9".into()]);
+        let mut key = DictationKey::from_codes(vec![162, 120], vec!["Ctrl".into(), "F9".into()]);
+        key.toggle = true;
         let encoded = serde_json::to_string(&key).unwrap();
         assert!(encoded.contains("\"codes\""));
         let decoded: DictationKey = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.code_list(), vec![162, 120]);
+        assert!(decoded.toggle);
 
         let old: DictationKey = serde_json::from_str(r#"{"code":120,"label":"F9"}"#).unwrap();
         assert_eq!(old.code_list(), vec![120]);
+        assert!(!old.toggle);
     }
 }

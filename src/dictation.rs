@@ -1,10 +1,10 @@
 //! Dictation itself: the key gesture, recording, transcription, and pasting. It runs on its
 //! own thread and hears everything as an `Event`, so none of its state is shared.
 //!
-//! Hold the key to record and release to paste. A quick double tap records hands-free until
-//! the next tap. Each recording is transcribed while the person speaks, and transcripts are
-//! pasted in the order they were spoken. With live input the words are typed as they are
-//! heard, and corrected when the model changes them.
+//! Hold the key to record and release to paste. An optional toggle mode starts on one press and
+//! stops on the next. Each recording is transcribed while the person speaks, and transcripts are
+//! pasted in the order they were spoken. With live input the words are typed as they are heard,
+//! and corrected when the model changes them.
 
 use crate::app::{App, Permission};
 use crate::clipboard::Clipboard;
@@ -166,6 +166,7 @@ pub fn spawn(app: AppHandle<App>, indicator: Indicator, prefs: Prefs) -> Sender<
             gesture: None,
             capture: None,
             visible: false,
+            active_toggle: false,
             stop_sound: None,
             output,
             waiting: Vec::new(),
@@ -206,6 +207,8 @@ struct Dictation {
     capture: Option<Capture>,
     /// The recording is long enough to show and to count as a dictation.
     visible: bool,
+    /// Whether the current recording was started by a toggle binding.
+    active_toggle: bool,
     /// The stop sound owed because the start sound played.
     stop_sound: Option<Sound>,
     output: Sender<Output>,
@@ -267,7 +270,11 @@ impl Dictation {
 
     fn handle(&mut self, event: Event) {
         match event {
-            Event::Key(Key::Press { at, target }) => self.press(at, target),
+            Event::Key(Key::Press {
+                at,
+                target,
+                toggle,
+            }) => self.press(at, target, toggle),
             Event::Key(Key::Release { at }) => self.release(at),
             Event::Key(Key::Chord) => {
                 if matches!(self.mode, Mode::Held | Mode::Waiting) {
@@ -302,7 +309,7 @@ impl Dictation {
             Event::Prefs(prefs) => {
                 self.prefs = *prefs;
                 keys::TYPES_WHILE_HELD.store(self.prefs.live, Ordering::Relaxed);
-                keys::set_binding(&self.prefs.key);
+                keys::set_bindings(&self.prefs.key, self.prefs.alternate_key.as_ref());
                 // A changed setting is also the way to retry a model that failed to load.
                 self.model_error = None;
                 self.load_model();
@@ -370,32 +377,39 @@ impl Dictation {
 
     // The key gesture
 
-    fn press(&mut self, at: f64, target: Option<i32>) {
+    fn press(&mut self, at: f64, target: Option<i32>, toggle: bool) {
         match self.mode {
+            Mode::Idle if self.capture.is_none() && self.engine.is_some() => {
+                if self.waiting.len() >= QUEUE_LIMIT {
+                    self.set_notice("Let the queued dictations finish before recording again.");
+                } else {
+                    self.start(at, target, toggle);
+                }
+            }
+            Mode::Idle => {}
+            Mode::Held if self.active_toggle => self.finish(),
             Mode::Locked => self.finish(),
             Mode::Waiting => {
-                if (0.0..=DOUBLE_TAP).contains(&(at - self.released_at)) {
+                if self.active_toggle {
+                    self.finish();
+                } else if (0.0..=DOUBLE_TAP).contains(&(at - self.released_at)) {
                     self.mode = Mode::Locked;
                     self.gesture = None;
                     self.show_capture();
                 } else {
                     // A late press is a new dictation, not the second half of a double tap.
                     self.discard();
-                    self.start(at, target);
+                    self.start(at, target, toggle);
                 }
             }
-            Mode::Idle if self.capture.is_none() && self.engine.is_some() => {
-                if self.waiting.len() >= QUEUE_LIMIT {
-                    self.set_notice("Let the queued dictations finish before recording again.");
-                } else {
-                    self.start(at, target);
-                }
-            }
-            Mode::Idle | Mode::Held => {}
+            Mode::Held => {}
         }
     }
 
     fn release(&mut self, at: f64) {
+        if self.active_toggle {
+            return;
+        }
         if self.mode != Mode::Held {
             return;
         }
@@ -434,7 +448,7 @@ impl Dictation {
 
     // Recording
 
-    fn start(&mut self, at: f64, target: Option<i32>) {
+    fn start(&mut self, at: f64, target: Option<i32>, toggle: bool) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
@@ -482,9 +496,19 @@ impl Dictation {
                     cancelled: Arc::new(AtomicBool::new(false)),
                     model: engine.id.clone(),
                 });
-                self.mode = Mode::Held;
+                self.mode = if toggle {
+                    Mode::Locked
+                } else {
+                    Mode::Held
+                };
+                self.active_toggle = toggle;
                 self.pressed_at = at;
-                self.gesture = Some(Instant::now() + Duration::from_secs_f64(TAP));
+                if toggle {
+                    self.gesture = None;
+                    self.show_capture();
+                } else {
+                    self.gesture = Some(Instant::now() + Duration::from_secs_f64(TAP));
+                }
             }
             Err(error) => self.set_notice(&format!(
                 "Could not record from {}. {error}",
@@ -537,7 +561,8 @@ impl Dictation {
     }
 
     fn end_gesture(&mut self) -> Option<Sound> {
-        (self.mode, self.gesture, self.visible) = (Mode::Idle, None, false);
+        (self.mode, self.gesture, self.visible, self.active_toggle) =
+            (Mode::Idle, None, false, false);
         self.indicator.level().set(0.0);
         self.stop_sound.take()
     }
@@ -624,7 +649,7 @@ impl Dictation {
         if wanted && !self.listening {
             let events = self.events.clone();
             self.listening = keys::start(move |key| drop(events.send(Event::Key(key))));
-            keys::set_binding(&self.prefs.key);
+            keys::set_bindings(&self.prefs.key, self.prefs.alternate_key.as_ref());
         } else if !wanted && self.listening {
             self.discard();
             keys::stop();

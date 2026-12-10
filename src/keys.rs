@@ -13,6 +13,7 @@ pub enum Key {
     Press {
         at: f64,
         target: Option<i32>,
+        toggle: bool,
     },
     Release {
         at: f64,
@@ -71,9 +72,13 @@ pub struct Stroke {
 struct Tap {
     /// The configured binding. The first code is also kept in `DictationKey::code` for old files.
     binding: Vec<u16>,
+    alternate: Vec<u16>,
+    binding_toggle: bool,
+    alternate_toggle: bool,
     /// Physical keys currently down, used to recognize a chord without relying on platform
     /// modifier flags (which do not identify arbitrary keys).
     down_keys: Vec<u16>,
+    suppressed: Vec<u16>,
     pressed: bool,
     /// The key went down with a modifier held, so the press belongs to the app in front.
     passes_through: bool,
@@ -96,7 +101,11 @@ struct CaptureDraft {
 
 static TAP: Mutex<Tap> = Mutex::new(Tap {
     binding: Vec::new(),
+    alternate: Vec::new(),
+    binding_toggle: false,
+    alternate_toggle: false,
     down_keys: Vec::new(),
+    suppressed: Vec::new(),
     pressed: false,
     passes_through: false,
     combo_blocked: false,
@@ -130,6 +139,7 @@ pub fn stop() {
         tap.capture,
     ) = (false, false, false, false, None);
     tap.down_keys.clear();
+    tap.suppressed.clear();
 }
 
 /// Whether the platform callback should forward input into the state machine.
@@ -139,21 +149,30 @@ pub fn is_listening() -> bool {
 
 pub fn set_binding(key: &DictationKey) {
     let mut tap = tap();
-    if tap.binding == key.code_list() {
-        return;
+    let codes = key.code_list();
+    if tap.binding != codes {
+        tap.binding = codes;
+        if tap.binding.is_empty() {
+            tap.binding.push(platform::DEFAULT_KEY.0);
+        }
+        tap.down_keys.clear();
+        (tap.pressed, tap.passes_through, tap.combo_blocked) = (false, false, false);
     }
-    tap.binding = key.code_list();
-    if tap.binding.is_empty() {
-        tap.binding.push(platform::DEFAULT_KEY.0);
-    }
-    tap.down_keys.clear();
-    (tap.pressed, tap.passes_through, tap.combo_blocked) = (false, false, false);
+    tap.binding_toggle = key.toggle;
+}
+
+pub fn set_bindings(key: &DictationKey, alternate: Option<&DictationKey>) {
+    set_binding(key);
+    let mut tap = tap();
+    tap.alternate = alternate.map(DictationKey::code_list).unwrap_or_default();
+    tap.alternate_toggle = alternate.is_some_and(|key| key.toggle);
 }
 
 /// Whether a key belongs to the configured binding. Windows uses this to suppress modifier
 /// components of a chord too; otherwise Ctrl+F9 would leak Ctrl into the foreground app.
 pub fn binding_contains(code: u16) -> bool {
-    tap().binding.iter().any(|&bound| bound == code)
+    let tap = tap();
+    tap.binding.contains(&code) || tap.alternate.contains(&code)
 }
 
 pub fn binding_is_combo() -> bool {
@@ -286,9 +305,9 @@ impl Tap {
                 }
             }
         }
-        let bound = self.binding.iter().any(|&key| key == code);
+        let bound = self.binding.contains(&code) || self.alternate.contains(&code);
         if repeat || down == self.down_keys.contains(&code) {
-            return if bound { self.passes_through } else { true };
+            return !self.suppressed.contains(&code);
         }
         if !repeat {
             if down {
@@ -319,27 +338,38 @@ impl Tap {
             if repeat {
                 return true;
             }
-            if self.binding.len() == 1 && modified {
+            if self.binding.len() == 1 && self.binding.contains(&code) && self.alternate.is_empty() && modified {
                 self.passes_through = true;
                 return true;
             }
             self.passes_through = false;
-            let complete = self.binding.iter().all(|key| self.down_keys.contains(key));
+            let complete = self.binding.iter().all(|key| self.down_keys.contains(key)) || (!self.alternate.is_empty() && self.alternate.iter().all(|key| self.down_keys.contains(key)));
             if complete && !self.combo_blocked && !self.pressed {
                 self.pressed = true;
+                let toggle = if !self.alternate.is_empty()
+                    && self.alternate.iter().all(|key| self.down_keys.contains(key))
+                {
+                    self.alternate_toggle
+                } else {
+                    self.binding_toggle
+                };
                 emit(Key::Press {
                     at,
                     target: platform::frontmost_app(),
+                    toggle,
                 });
             }
-            // Binding keys are owned by Blah, including modifiers in a chord.
-            false
+            let suppress = complete && !self.combo_blocked;
+            if suppress && !self.suppressed.contains(&code) { self.suppressed.push(code); }
+            !suppress
         } else {
+            let suppressed = self.suppressed.contains(&code);
+            self.suppressed.retain(|held| *held != code);
             if self.passes_through {
                 self.passes_through = false;
                 return true;
             }
-            let complete = self.binding.iter().all(|key| self.down_keys.contains(key));
+            let complete = self.binding.iter().all(|key| self.down_keys.contains(key)) || (!self.alternate.is_empty() && self.alternate.iter().all(|key| self.down_keys.contains(key)));
             if self.pressed && !complete {
                 self.pressed = false;
                 emit(Key::Release { at });
@@ -347,7 +377,7 @@ impl Tap {
             if !self.binding.iter().any(|key| self.down_keys.contains(key)) {
                 self.combo_blocked = false;
             }
-            false
+            !suppressed
         }
     }
 }
@@ -371,7 +401,11 @@ mod tests {
         };
         let mut tap = Tap {
             binding: vec![P],
+            alternate: Vec::new(),
+            binding_toggle: false,
+            alternate_toggle: false,
             down_keys: Vec::new(),
+            suppressed: Vec::new(),
             pressed: false,
             passes_through: false,
             combo_blocked: false,
@@ -422,7 +456,11 @@ mod tests {
         };
         let mut tap = Tap {
             binding: vec![CTRL, F9],
+            alternate: vec![121],
+            binding_toggle: false,
+            alternate_toggle: true,
             down_keys: Vec::new(),
+            suppressed: Vec::new(),
             pressed: false,
             passes_through: false,
             combo_blocked: false,
@@ -442,13 +480,19 @@ mod tests {
                 String::new,
             )
         };
-        assert!(!send(CTRL, true));
-        assert!(!send(CTRL, true));
+        // A chord component alone, including its autorepeat, must keep typing normally.
+        assert!(send(F9, true));
+        assert!(send(F9, true));
+        assert!(send(F9, false));
+        assert!(send(CTRL, true));
+        assert!(send(CTRL, true));
         assert!(!send(F9, true));
         assert!(!send(F9, true));
+        assert!(!send(121, true));
         assert!(!send(F9, false));
-        assert!(!send(F9, false));
-        assert!(!send(CTRL, false));
+        assert!(send(F9, false));
+        assert!(send(CTRL, false));
+        assert!(!send(121, false));
         assert_eq!(*heard.lock().unwrap(), ["press", "release"]);
     }
 }

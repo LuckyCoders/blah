@@ -139,7 +139,7 @@ fn remember_key(key: u16, down: bool) -> bool {
 fn modifier_held_except(key: u16) -> bool {
     MODIFIERS
         .iter()
-        .filter(|&&other| other != key)
+        .filter(|&&other| other != key && !(key == VK_RMENU && other == VK_LCONTROL))
         .any(|&other| KEY_DOWN[other as usize].load(Ordering::Relaxed))
 }
 
@@ -230,10 +230,20 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
     if code == HC_ACTION as i32 {
         // SAFETY: for this code Windows passes a valid event for the duration of the call.
         let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        // Keys that Blah sends itself, the Ctrl-V of a paste, are not the person's.
-        if event.flags & LLKHF_INJECTED == 0 {
-            let key = event.vkCode as u16;
-            let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let key = event.vkCode as u16;
+        let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        // Keys that Blah sends itself, the Ctrl-V of a paste, are not the person's. Some
+        // keyboard remappers and firmware, however, emit a physical key-down followed by an
+        // injected key-up. If that key is a configured binding that we already tracked down,
+        // accepting the release is necessary to recover the state machine instead of leaving the
+        // microphone permanently active.
+        let injected_release = event.flags & LLKHF_INJECTED != 0
+            && !down
+            && keys::binding_contains(key)
+            && KEY_DOWN
+                .get(key as usize)
+                .is_some_and(|state| state.load(Ordering::Relaxed));
+        if event.flags & LLKHF_INJECTED == 0 || injected_release {
             let listening = keys::is_listening();
             let capturing = keys::is_capturing();
             if listening && capturing {
@@ -257,7 +267,7 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 // Modifier keys are only observed, so Ctrl and Shift keep working in shortcuts.
                 // With live input the dictation key is kept from Windows even then: text typed while
                 // Ctrl counts as held would be shortcuts, and Backspace would erase words.
-                let binding_modifier = keys::binding_is_combo() && keys::binding_contains(key);
+                let binding_modifier = keys::binding_contains(key);
                 if !passes
                     && (binding_modifier
                         || !MODIFIERS.contains(&key)
@@ -312,7 +322,9 @@ fn capture_poller() {
             if matches!(code, VK_SHIFT | VK_CONTROL | VK_MENU) {
                 continue;
             }
-            let down = async_is_down(code);
+            // AltGr layouts expose a synthetic Left Ctrl alongside Right Alt.
+            // Record Right Alt once instead of an artificial Ctrl+Alt chord.
+            let down = async_is_down(code) && !(code == VK_LCONTROL && async_is_down(VK_RMENU));
             if down == previous[code as usize] {
                 continue;
             }
@@ -358,6 +370,20 @@ fn label(event: &KBDLLHOOKSTRUCT) -> String {
 }
 
 fn label_parts(vk_code: u16, scan_code: u32, is_extended: bool) -> String {
+    let modifier = match vk_code {
+        VK_LSHIFT => Some("Left Shift"),
+        VK_RSHIFT => Some("Right Shift"),
+        VK_LCONTROL => Some("Left Ctrl"),
+        VK_RCONTROL => Some("Right Ctrl"),
+        VK_LMENU => Some("Left Alt"),
+        VK_RMENU => Some("Right Alt"),
+        VK_LWIN => Some("Left Windows"),
+        VK_RWIN => Some("Right Windows"),
+        _ => None,
+    };
+    if let Some(name) = modifier {
+        return name.into();
+    }
     let mut name = [0u16; 64];
     let extended = u32::from(is_extended);
     // SAFETY: the buffer's length is passed, and Windows writes at most that many units.
